@@ -19,9 +19,9 @@ use soroban_env_host::xdr::{
     ContractIdPreimage, ExtensionPoint, Hash, HashIdPreimage, HashIdPreimageContractId,
     HostFunction, Int128Parts, InvokeContractArgs, LedgerEntry, LedgerEntryData, LedgerEntryExt,
     LedgerHeader, LedgerKey, LedgerKeyAccount, LedgerKeyContractCode, LedgerKeyContractData,
-    LedgerKeyTrustLine, PublicKey, ReadXdr, ScAddress, ScMap, ScMapEntry, ScSymbol, ScVal, ScVec,
-    SequenceNumber, String32, Thresholds, TrustLineAsset, TrustLineEntry, TrustLineEntryExt,
-    Uint256, WriteXdr,
+    LedgerKeyTrustLine, PublicKey, ReadXdr, ScAddress, ScContractInstance, ScMap, ScMapEntry,
+    ScSymbol, ScVal, ScVec, SequenceNumber, String32, Thresholds, TrustLineAsset, TrustLineEntry,
+    TrustLineEntryExt, Uint256, WriteXdr,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
@@ -688,7 +688,8 @@ impl Twin {
     /// `current` (as an i128, or one i128 field of a map) and sets it to
     /// `target`, keeping the change only if `check` then reads `target`.
     /// With `holder`, only keys that name the holder are tried, and a
-    /// missing entry is tried as a plain i128.
+    /// missing entry is tried as a plain i128. The contract's instance
+    /// storage is one entry holding many values, so each value is tried.
     #[allow(clippy::too_many_arguments)]
     fn overwrite_read(
         &self,
@@ -705,56 +706,52 @@ impl Twin {
             let LedgerKey::ContractData(k) = key else {
                 continue;
             };
-            if k.contract != ScAddress::Contract(contract.clone())
-                || k.key == ScVal::LedgerKeyContractInstance
-                || !tried.insert(key.clone())
-            {
+            if k.contract != ScAddress::Contract(contract.clone()) || !tried.insert(key.clone()) {
                 continue;
             }
-            if let Some(h) = holder {
-                if !mentions(&k.key, h) {
-                    continue;
-                }
-            }
             let existing = edit.get(key)?;
-            let new_val = match &existing {
-                Some(e) => match replace_i128(&contract_data(e)?.val, current, target)? {
-                    Some(v) => v,
-                    None => continue,
-                },
-                None if holder.is_some() && current == 0 => i128_val(target),
+            let value = existing.as_ref().map(contract_data).transpose()?;
+            let candidates = match value.map(|d| d.val) {
+                Some(ScVal::ContractInstance(instance)) => {
+                    replace_in_instance(&instance, holder, current, target)?
+                }
+                _ if holder.is_some_and(|h| !mentions(&k.key, h)) => continue,
+                Some(val) => replace_i128(&val, current, target)?.into_iter().collect(),
+                None if holder.is_some() && current == 0 => vec![i128_val(target)],
                 None => continue,
             };
-            let mut trial = edit.overlay.clone();
             let live_until = edit.live_until(key, None)?;
             let ext = existing
                 .as_ref()
                 .map(|e| e.entry.ext.clone())
                 .unwrap_or(LedgerEntryExt::V0);
-            trial.insert(
-                key.clone(),
-                Some(StoredEntry {
-                    entry: Arc::new(LedgerEntry {
-                        last_modified_ledger_seq: edit.ledger.sequence,
-                        data: LedgerEntryData::ContractData(ContractDataEntry {
-                            ext: ExtensionPoint::V0,
-                            contract: k.contract.clone(),
-                            key: k.key.clone(),
-                            durability: k.durability,
-                            val: new_val,
+            for val in candidates {
+                let mut trial = edit.overlay.clone();
+                trial.insert(
+                    key.clone(),
+                    Some(StoredEntry {
+                        entry: Arc::new(LedgerEntry {
+                            last_modified_ledger_seq: edit.ledger.sequence,
+                            data: LedgerEntryData::ContractData(ContractDataEntry {
+                                ext: ExtensionPoint::V0,
+                                contract: k.contract.clone(),
+                                key: k.key.clone(),
+                                durability: k.durability,
+                                val,
+                            }),
+                            ext: ext.clone(),
                         }),
-                        ext,
+                        live_until,
+                        mark: Mark::Local,
                     }),
-                    live_until,
-                    mark: Mark::Local,
-                }),
-            );
-            if check(trial.clone()).ok() == Some(target) {
-                edit.overlay = trial;
-                return Ok(Some(json!({
-                    "key": key.to_xdr_base64(XDR_LIMITS)?,
-                    "describe": describe_key(key),
-                })));
+                );
+                if check(trial.clone()).ok() == Some(target) {
+                    edit.overlay = trial;
+                    return Ok(Some(json!({
+                        "key": key.to_xdr_base64(XDR_LIMITS)?,
+                        "describe": describe_key(key),
+                    })));
+                }
             }
         }
         Ok(None)
@@ -1202,6 +1199,34 @@ fn replace_i128(val: &ScVal, current: i128, target: i128) -> Result<Option<ScVal
     }
 }
 
+/// Copies of `instance`, each with one value of its storage that holds
+/// `current` set to `target`. With `holder`, only values whose key names it.
+fn replace_in_instance(
+    instance: &ScContractInstance,
+    holder: Option<&ScAddress>,
+    current: i128,
+    target: i128,
+) -> Result<Vec<ScVal>> {
+    let mut out = Vec::new();
+    let Some(storage) = &instance.storage else {
+        return Ok(out);
+    };
+    for (i, item) in storage.iter().enumerate() {
+        if holder.is_some_and(|h| !mentions(&item.key, h)) {
+            continue;
+        }
+        if let Some(val) = replace_i128(&item.val, current, target)? {
+            let mut items = storage.0.to_vec();
+            items[i].val = val;
+            out.push(ScVal::ContractInstance(ScContractInstance {
+                executable: instance.executable.clone(),
+                storage: Some(ScMap(items.try_into()?)),
+            }));
+        }
+    }
+    Ok(out)
+}
+
 /// Whether `val` contains `address` anywhere inside it.
 fn mentions(val: &ScVal, address: &ScAddress) -> bool {
     match val {
@@ -1258,6 +1283,31 @@ mod tests {
             Some(balance_value(9, true, false).unwrap())
         );
         assert_eq!(balance_flags(&sac), Some((true, false)));
+    }
+
+    #[test]
+    fn replaces_a_supply_in_instance_storage() {
+        let instance = |supply: i128| ScContractInstance {
+            executable: ContractExecutable::StellarAsset,
+            storage: Some(ScMap(
+                [("Cap", 7), ("Decimals", 3), ("TotalSupply", supply)]
+                    .map(|(k, v)| ScMapEntry {
+                        key: symbol(k),
+                        val: i128_val(v),
+                    })
+                    .to_vec()
+                    .try_into()
+                    .unwrap(),
+            )),
+        };
+        // Both values that hold 7 are offered; the caller tries each.
+        let found = replace_in_instance(&instance(7), None, 7, 9).unwrap();
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[1], ScVal::ContractInstance(instance(9)));
+        let holder = ScAddress::Account(zero_account());
+        assert!(replace_in_instance(&instance(7), Some(&holder), 7, 9)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
