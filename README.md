@@ -8,6 +8,13 @@ it, and they run against real mainnet contracts, tokens and balances on your
 machine. State is copied from mainnet the first time anything reads it, and
 every entry says how sure Twin is that it matches mainnet at the fork ledger.
 
+```bash
+make demo
+```
+
+runs a price crash and a real Blend liquidation on a recorded fork of mainnet,
+without a connection to mainnet (see "How to run").
+
 ## Who it is for
 
 Teams that build Soroban contracts or integrations that touch mainnet
@@ -55,62 +62,74 @@ today:
   snapshot and revert.
 - `twin_trace`: the call tree of any transaction Twin applied, with
   arguments, return values, events, auth, CPU and memory per call, and the
-  fee breakdown.
+  fee breakdown. Open `/trace` on a running Twin to browse them.
+- `--cache <file>` keeps a fork in a file, to continue it later or share it,
+  and `--offline` runs from that file alone.
 - Random dev accounts for each install, funded when Twin forks.
 - `js/`: a typed client for the `twin_*` methods and a test fixture that
   starts a Twin, tested with the unmodified Stellar JS SDK 17.4.0.
 
-Not there yet: Twin keeps the fork in memory, so its state is gone when
-Twin stops. And it applies three of the classic operations, not all of them.
+Not there yet: what you do on a Twin is gone when it stops (`--cache` keeps
+what Twin copied from mainnet, not your own transactions). And it applies three
+of the classic operations, not all of them.
 
 ## How to run
-
-You need Rust 1.84 or later with the `wasm32v1-none` target
-(`rustup target add wasm32v1-none`), the Stellar CLI (tested with 30.0.1),
-python3, curl, and internet access to `mainnet.sorobanrpc.com`.
 
 The demo, in one command:
 
 ```bash
-./scripts/demo.sh
+make demo
 ```
 
-It builds Twin and a small example contract (`examples/counter`), forks
-mainnet, funds a new account with Twin's friendbot, deploys the contract with
-`stellar contract deploy`, calls it with `stellar contract invoke`, sends 5
-XLM to a real mainnet account through mainnet's own XLM contract and 1 XLM
-as a classic payment, shows Twin refusing an operation it does not apply
-yet, and reads the results back with
-`getTransactions`, `getEvents` and `getFeeStats`. It uses a temporary Stellar
-CLI config, so your own networks and keys are untouched. If port 8000 is
-taken, run `TWIN_PORT=8010 ./scripts/demo.sh`.
+It needs Rust 1.84 or later, the Stellar CLI (tested with 30.0.1) and python3.
+Cargo downloads Twin's dependencies the first time; after that nothing needs a
+network. With Docker instead of those three, run `make docker-demo`: it builds
+an image, then runs the demo in a container that has no network at all.
 
-The Stellar CLI prints stellar.expert and Stellar Lab links after each
-transaction, because Twin uses mainnet's network passphrase. Those
-transactions exist only on your Twin, so the links do not resolve.
-
-`./scripts/price-drop.sh` is the cheat-method demo, on real Blend lending
-positions:
+The demo runs on a fork of mainnet recorded in `demo/mainnet.json.gz`:
 
 1. A whale: `twin_setBalance` gives a dev account 5,000,000 USDC through its
    trust line.
 2. Real Blend borrowers, with their health factors at mainnet's prices.
 3. Twin impersonates the price oracle's admin, which posts a price round
    with XLM 40% lower through the oracle's own `set_price`.
-4. The same borrowers: which ones Blend would now liquidate.
+4. The same borrowers: which ones Blend would now liquidate, and how much of
+   each position.
 5. A liquidation: an auction, 200 ledgers mined with `twin_mine`, and the
    dev account filling it.
 6. `twin_trace` of the fill, then `twin_revert` to before the price drop.
+7. How sure Twin is of every entry all this read.
 
-With `TWIN_BUNDLE=rehearsal.json`, it also saves the whole rehearsal as a
-bundle before the revert, for a receipt.
+`make demo PAUSE=1` waits after the liquidation, so you can open
+http://127.0.0.1:8000/trace and look through it in a browser.
 
-The borrowers are ones that borrowed in the week before 15 December 2026;
-their positions are read live from the fork, so the numbers change as they
-do on mainnet. It takes about 20 seconds.
+`make demo-live` runs the same steps on a new fork, at mainnet's latest ledger.
+It takes about 25 seconds and needs internet access to
+`mainnet.sorobanrpc.com`. The borrowers are ones that borrowed in the week
+before 15 December 2026. Their positions come from the fork, so the numbers
+change as they do on mainnet.
 
-`./scripts/compare-demo.sh` runs mainnet contracts through Twin and
-compares Twin's simulations with mainnet's, field by field.
+The other demos and checks, which need that access too:
+
+- `make deploy-demo` forks mainnet, funds a new account with Twin's friendbot,
+  and uses the Stellar CLI to deploy a small contract (`examples/counter`) and
+  call it. It sends 5 XLM to a real mainnet account through mainnet's own XLM
+  contract and 1 XLM as a classic payment, shows Twin refusing an operation it
+  does not apply yet, and reads the results back with `getTransactions`,
+  `getEvents` and `getFeeStats`. It also needs the wasm target
+  (`rustup target add wasm32v1-none`).
+- `make verify` checks receipt 1 against testnet and mainnet, and replays it
+  (see "Receipts").
+- `./scripts/compare-demo.sh` runs mainnet contracts through Twin and compares
+  Twin's simulations with mainnet's, field by field.
+
+The demos use a temporary Stellar CLI config, so your own networks and keys are
+untouched. If port 8000 is taken, add `TWIN_PORT=8010`, as in
+`make demo TWIN_PORT=8010`.
+
+The Stellar CLI prints stellar.expert and Stellar Lab links after each
+transaction, because Twin uses mainnet's network passphrase. Those
+transactions exist only on your Twin, so the links do not resolve.
 
 By hand:
 
@@ -133,7 +152,18 @@ stellar contract invoke --network twin --source alice --send=no \
 
 The last command calls mainnet's native XLM token contract and prints
 `"100000000000"`: alice's 10,000 XLM from Twin's friendbot, in stroops.
-Drop `--send=no` from a call that changes state and Twin applies it.
+Drop `--send=no` from a call that changes state and Twin applies it. Then open
+http://127.0.0.1:8000/trace to see every call it made.
+
+With Docker:
+
+```bash
+docker build -t twin .
+docker run --rm -p 127.0.0.1:8000:8000 twin
+```
+
+Keep the `127.0.0.1`: without it, Docker opens the port to your network, and
+anyone who reaches a Twin can change its state.
 
 `twin fork` options:
 
@@ -144,6 +174,8 @@ Drop `--send=no` from a call that changes state and Twin applies it.
 | `--host <ip>` | `127.0.0.1` | Address to listen on. The `twin_*` methods have no authentication, so keep this local. |
 | `--port <n>` | `8000` | Port to listen on. Twin refuses a port something else already answers on. |
 | `--strict` | off | Refuse to serve entries Twin cannot prove are exact at the fork ledger |
+| `--cache <file>` | none | Keep what Twin copies from the network in this file, or continue the fork it holds (see "Keeping a fork") |
+| `--offline` | off | Never use the network: serve only what the `--cache` file holds |
 | `--no-follow` | off | Do not read the ledgers mainnet closes after the fork. Saves bandwidth, but entries mainnet changes are then served as they are when read, marked `unverified` |
 | `--allow-origin <origin>` | none | Also answer web pages from this site, or `*` for any. Pages on localhost are always answered; Twin refuses other sites, since a browser would let them call it |
 | `--allow-real-keys` | off | Accept transactions signed by keys that control mainnet accounts (see below) |
@@ -151,6 +183,29 @@ Drop `--send=no` from a call that changes state and Twin applies it.
 | `--dev-balance <xlm>` | `10000` | XLM each dev account gets |
 
 Logging is set with `TWIN_LOG` (for example `TWIN_LOG=debug`).
+
+### Keeping a fork
+
+```bash
+./target/release/twin fork mainnet --cache fork.json.gz            # make one, or continue it
+./target/release/twin fork mainnet --cache fork.json.gz --offline  # without a network
+```
+
+The file holds the fork ledger and every entry Twin has copied from the
+network, with its mark, and Twin saves it as it copies more. Started again with
+the same file, Twin continues the same fork: the same ledger, the same values,
+and a clock that starts at the fork's time. Give the file to someone else, or
+to a CI job, and they test against exactly the state you did. What you did on
+the Twin itself is not in it.
+
+Offline, Twin can only serve what the file holds:
+
+- Anything else is reported as absent and marked `unverified`, with a warning
+  in the log and a count in `twin_info` (`notInCache`). `--strict` refuses it
+  instead. So record a fork by running what you want to repeat.
+- Twin cannot ask whether a key controls a mainnet account, so it cannot refuse
+  signatures from such keys unless the file says so (see "Sending
+  transactions"). Use throwaway keys.
 
 ### Dev accounts
 
@@ -222,7 +277,12 @@ swap in code whose `__check_auth` accepts what you need.
 
 ### Traces
 
-`twin_trace` returns JSON and a `text` form. The calls, their arguments,
+Open `/trace` on a running Twin (http://127.0.0.1:8000/trace) to browse the
+transactions it applied. The page is part of Twin and loads nothing from
+elsewhere. Click a call for its full arguments and memory use; the bar behind a
+call's CPU instructions shows its share of the whole.
+
+`twin_trace` returns the same as JSON and as a `text` form. The calls, their arguments,
 return values and events come from the host's diagnostic events. The host's
 trace hook gives each call's CPU instructions and memory, and the exact
 nesting even when a call failed and its caller carried on. Fees come from
@@ -268,6 +328,8 @@ mainnet, so Twin has three guards:
   covers transaction signatures and the keys in authorization entries.
   Keys from `stellar keys generate`, funded by Twin's friendbot, are
   accepted. `--allow-real-keys` turns the check off, if you accept the risk.
+  With `--offline` Twin cannot ask mainnet, so the check only knows the
+  accounts in the cache file.
 
 Of the classic operations, Twin applies CreateAccount, Payment (no path
 payments) and ChangeTrust, with stellar-core's checks, result codes, fees
@@ -392,7 +454,9 @@ running your setup.
 ./target/release/twin verify 1
 ```
 
-Receipt 1 is the liquidation from `scripts/price-drop.sh`. Its bundle is
+Receipt 1 is the liquidation from the demo, run on an earlier fork with
+`TWIN_BUNDLE=<file> ./scripts/price-drop.sh`, which saves the rehearsal as a
+bundle. That bundle is
 `receipts/blend-liquidation.json`; add `--bundle receipts/blend-liquidation.json`
 to check your copy instead of downloading it.
 
@@ -480,6 +544,8 @@ upgraded, and a receipt cannot be changed.
   simulation; Twin derives the seed from the transaction and the ledger, so
   the same simulation gives the same answer twice.
 - `xdrFormat: "json"` is not supported yet; base64 is.
+- A fork continued from a `--cache` file starts at the fork ledger's time, not
+  now, so recorded oracle prices are as fresh as they were.
 - With `--no-follow`, a key mainnet has no entry for is reported as absent
   even if it existed at the fork and was deleted afterwards, and a longer time
   to live is not seen as a change.
@@ -511,8 +577,10 @@ contracts/receipts      the receipts contract
 js/                     TypeScript client and test fixture
 conformance/            full reports of published conformance runs
 receipts/               the Blend liquidation as a bundle, replayed by the tests
-examples/counter        a small contract for the demo
+demo/                   the recorded fork that make demo runs on
+examples/counter        a small contract for make deploy-demo
 scripts/                the demos, and checks against mainnet
+Makefile, Dockerfile    the commands above, and the images
 ```
 
 Run the tests with `cargo test`, here and in `contracts/receipts`. They need no

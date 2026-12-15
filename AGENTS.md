@@ -5,17 +5,28 @@ Notes for anyone, human or agent, working in this repository.
 ## The one demo command
 
 ```bash
-./scripts/demo.sh
+make demo
 ```
 
-Needs Rust with the `wasm32v1-none` target (`rustup target add
-wasm32v1-none`), the Stellar CLI, python3, curl and internet access to
-`mainnet.sorobanrpc.com`. Set `TWIN_PORT` if port 8000 is taken. The script
-uses a temporary Stellar CLI config and stops Twin when it exits.
+Needs Rust, the Stellar CLI and python3. It runs on the fork of mainnet
+recorded in `demo/mainnet.json.gz`, so once Cargo has Twin's dependencies it
+needs no network, and it exits with 0 only if every step worked. Set the port
+with `make demo TWIN_PORT=8010` if 8000 is taken. The script uses a temporary
+Stellar CLI config and stops Twin when it exits. `make docker-demo` needs only
+Docker.
 
-`./scripts/price-drop.sh` is the cheat-method demo: a whale, a 40% XLM
-price drop through the oracle's impersonated admin, and a real Blend
-position liquidated, traced and reverted (steps in `scripts/price_drop.py`).
+It shows a whale, a 40% XLM price drop through the oracle's impersonated admin,
+and a real Blend position liquidated, traced and reverted
+(`scripts/price-drop.sh`, with the steps in `scripts/price_drop.py`).
+`make demo-live` runs the same on a new fork, which needs internet access to
+`mainnet.sorobanrpc.com`.
+
+## Other checks
+
+These need that access too.
+
+`make deploy-demo` deploys and calls a contract with the Stellar CLI. It also
+needs the wasm target (`rustup target add wasm32v1-none`).
 
 `./scripts/compare-demo.sh` compares Twin's simulations with mainnet's,
 field by field.
@@ -33,8 +44,10 @@ cargo fmt --all
 cargo clippy --all-targets
 ```
 
-The tests need no network. `contracts/receipts` is its own workspace: run
-`cargo test` there too. The JS tests start a Twin that forks mainnet:
+`make check` runs the last two as they must pass, and `make test` all the Rust
+tests, which need no network. `contracts/receipts` is its own workspace: run
+`cargo test` there too, if you do not use `make test`. The JS tests start a
+Twin that forks mainnet:
 `cd js && npm ci && TWIN_BIN=../target/release/twin npm test`.
 
 To check against mainnet, run Twin and then
@@ -54,7 +67,7 @@ called, so leave a minute between runs, or set `TWIN_RPC` to your own.
   `follow.rs` reads the ledgers mainnet closes after the fork and keeps what
   changed entries held before. `conformance.rs` replays mainnet transactions.
   `bundle.rs` records and replays what a Twin did, and `receipt.rs` reads
-  receipts from the contract.
+  receipts from the contract. `cache.rs` is the `--cache` file.
 - `crates/twin-core/src/apply`: applying a transaction. `validate.rs` holds
   stellar-core's checks in its order, `signatures.rs` its signature
   algorithm, `fees.rs` resource fees, `soroban.rs` the three Soroban
@@ -65,7 +78,7 @@ called, so leave a minute between runs, or set `TWIN_RPC` to your own.
 - `crates/twin-rpc`: the JSON-RPC server (axum); `history.rs` serves
   getTransaction(s), getLedgers and getEvents, `fee_stats.rs` getFeeStats,
   `cheats.rs` the `twin_*` methods' parameters, `origins.rs` which web pages
-  may call Twin.
+  may call Twin, and `trace.html` the page at `/trace`.
 - `crates/twin-cli`: the `twin` binary; `dev_accounts.rs` makes and keeps
   the random dev account keys, `conformance.rs` and `receipt.rs` the commands
   of those names.
@@ -76,7 +89,10 @@ called, so leave a minute between runs, or set `TWIN_RPC` to your own.
   `crates/twin-core/tests/replay.rs` replays offline. Receipt 1 on testnet
   names this file and holds its hashes, so never change, move or delete it. To
   record another, run `TWIN_BUNDLE=receipts/<name>.json ./scripts/price-drop.sh`.
-- `examples/counter`: a small contract for the demo. It is its own Cargo
+- `demo/mainnet.json.gz`: the fork `make demo` runs on, recorded with
+  `make record-demo`. If you change the cache format, or what the demo reads,
+  record it again. `crates/twin-core/tests/demo_fork.rs` checks it still loads.
+- `examples/counter`: a small contract for `make deploy-demo`. It is its own Cargo
   workspace, built for wasm with `stellar contract build`.
 
 ## Rules of the codebase
@@ -99,6 +115,10 @@ called, so leave a minute between runs, or set `TWIN_RPC` to your own.
   receipts: they cannot be changed.
 - Twin listens on localhost by default and refuses web pages from other sites.
   Keep it that way: the `twin_*` methods have no authentication.
+- `trace.html` shows values that contracts chose, so it puts them on the page
+  as text only, and it loads nothing from other sites.
+- Offline, what is not in the cache file is reported as absent, marked
+  `unverified`, counted and warned about. Never serve it as certain.
 - Dev account keys are random for each install. Never add fixed or
   well-known keys.
 - Impersonation must never write Twin's signer into stored state.
