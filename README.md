@@ -1,0 +1,380 @@
+# Twin
+
+A writable copy of Stellar mainnet that speaks the standard Stellar RPC.
+
+`twin fork mainnet` starts a local server that answers the same JSON-RPC as
+any Stellar RPC node. Point the Stellar CLI, the JS SDK or your own tests at
+it, and they run against real mainnet contracts, tokens and balances on your
+machine. State is copied from mainnet the first time anything reads it, and
+every entry says how sure Twin is that it matches mainnet at the fork ledger.
+
+## Who it is for
+
+Teams that build Soroban contracts or integrations that touch mainnet
+protocols, and want to try a change against real state before they ship:
+rehearse a contract upgrade, test an integration against live pools and
+tokens, or reproduce a bug at a known ledger.
+
+## What works
+
+Twin was built during Stellar Hacks: Full Orbit (December 2026). What works
+today:
+
+- `twin fork mainnet` (or `testnet`, or `--rpc <url>`) pins the fork at the
+  upstream's latest ledger. Twin refuses to start if the upstream runs a newer
+  protocol than its host supports (protocol 30), rather than run old rules.
+- Every standard Stellar RPC method: `getHealth`, `getNetwork`,
+  `getVersionInfo`, `getLatestLedger`, `getLedgerEntries`,
+  `simulateTransaction`, `sendTransaction`, `getTransaction`,
+  `getTransactions`, `getLedgers`, `getEvents` and `getFeeStats`.
+- `sendTransaction` applies Soroban transactions (InvokeHostFunction,
+  ExtendFootprintTTL, RestoreFootprint) and the classic operations
+  CreateAccount, Payment and ChangeTrust, plain or fee-bumped, the way
+  stellar-core 30 does: the same checks in the same order, signatures and
+  thresholds, sequence numbers, fees from the network's on-chain settings,
+  refunds, fee events, and v4 meta. Each transaction closes a new ledger, so
+  `stellar contract deploy` and `stellar contract invoke` work unchanged.
+- History reads serve Twin's own ledgers after the fork and pass through to
+  mainnet for ledgers at or before it.
+- Replay guards, so nothing done on Twin can be replayed on mainnet (see
+  "Sending transactions" below).
+- A friendbot at `/friendbot`, so `stellar keys fund` works unchanged.
+- A mark on every entry served (`twinMark`: `exact`, `unverified` or
+  `local`), counts in `twin_info`, and `--strict` to refuse unverified entries.
+- `scripts/compare-simulation.py`, which sends one transaction to Twin and to
+  mainnet and compares the answers field by field.
+- Cheat methods (`twin_*`, below): set any balance, token holding, contract
+  storage, ledger entry or contract code; act as any account without its
+  keys; mine ledgers and move time forward (TTLs expire as they would);
+  snapshot and revert.
+- `twin_trace`: the call tree of any transaction Twin applied, with
+  arguments, return values, events, auth, CPU and memory per call, and the
+  fee breakdown.
+- Random dev accounts for each install, funded when Twin forks.
+
+Not there yet: Twin keeps the fork in memory, so its state is gone when
+Twin stops. And for an entry mainnet changed after the fork, Twin cannot yet
+recover the value it had at the fork (see "How exact is it?").
+
+## How to run
+
+You need Rust 1.84 or later with the `wasm32v1-none` target
+(`rustup target add wasm32v1-none`), the Stellar CLI (tested with 30.0.1),
+python3, curl, and internet access to `mainnet.sorobanrpc.com`.
+
+The demo, in one command:
+
+```bash
+./scripts/demo.sh
+```
+
+It builds Twin and a small example contract (`examples/counter`), forks
+mainnet, funds a new account with Twin's friendbot, deploys the contract with
+`stellar contract deploy`, calls it with `stellar contract invoke`, sends 5
+XLM to a real mainnet account through mainnet's own XLM contract and 1 XLM
+as a classic payment, shows Twin refusing an operation it does not apply
+yet, and reads the results back with
+`getTransactions`, `getEvents` and `getFeeStats`. It uses a temporary Stellar
+CLI config, so your own networks and keys are untouched. If port 8000 is
+taken, run `TWIN_PORT=8010 ./scripts/demo.sh`.
+
+The Stellar CLI prints stellar.expert and Stellar Lab links after each
+transaction, because Twin uses mainnet's network passphrase. Those
+transactions exist only on your Twin, so the links do not resolve.
+
+`./scripts/price-drop.sh` is the cheat-method demo, on real Blend lending
+positions:
+
+1. A whale: `twin_setBalance` gives a dev account 5,000,000 USDC through its
+   trust line.
+2. Real Blend borrowers, with their health factors at mainnet's prices.
+3. Twin impersonates the price oracle's admin, which posts a price round
+   with XLM 40% lower through the oracle's own `set_price`.
+4. The same borrowers: which ones Blend would now liquidate.
+5. A liquidation: an auction, 200 ledgers mined with `twin_mine`, and the
+   dev account filling it.
+6. `twin_trace` of the fill, then `twin_revert` to before the price drop.
+
+The borrowers are ones that borrowed in the week before 15 December 2026;
+their positions are read live from the fork, so the numbers change as they
+do on mainnet. It takes about 20 seconds.
+
+`./scripts/compare-demo.sh` runs mainnet contracts through Twin and
+compares Twin's simulations with mainnet's, field by field.
+
+By hand:
+
+```bash
+cargo build --release
+./target/release/twin fork mainnet
+```
+
+Then, in another terminal:
+
+```bash
+stellar network add twin --rpc-url http://127.0.0.1:8000 \
+  --network-passphrase "Public Global Stellar Network ; September 2015"
+stellar keys generate alice
+stellar keys fund alice --network twin
+stellar contract invoke --network twin --source alice --send=no \
+  --id CAS3J7GYLGXMF6TDJBBYYSE3HQ6BBSMLNUQ34T6TZMYMW2EVH34XOWMA \
+  -- balance --id alice
+```
+
+The last command calls mainnet's native XLM token contract and prints
+`"100000000000"`: alice's 10,000 XLM from Twin's friendbot, in stroops.
+Drop `--send=no` from a call that changes state and Twin applies it.
+
+`twin fork` options:
+
+| Option | Default | Meaning |
+|---|---|---|
+| `NETWORK` | `mainnet` | `mainnet` or `testnet` |
+| `--rpc <url>` | a public endpoint | The Stellar RPC to fork from (also `TWIN_RPC`) |
+| `--host <ip>` | `127.0.0.1` | Address to listen on. The `twin_*` methods have no authentication, so keep this local. |
+| `--port <n>` | `8000` | Port to listen on. Twin refuses a port something else already answers on. |
+| `--strict` | off | Refuse to serve entries Twin cannot prove are exact at the fork ledger |
+| `--allow-real-keys` | off | Accept transactions signed by keys that control mainnet accounts (see below) |
+| `--dev-accounts <n>` | `10` | How many dev accounts to fund when Twin forks |
+| `--dev-balance <xlm>` | `10000` | XLM each dev account gets |
+
+Logging is set with `TWIN_LOG` (for example `TWIN_LOG=debug`).
+
+### Dev accounts
+
+The first time Twin runs, it makes random keys for its dev accounts and
+keeps them in `~/.twin/dev-accounts.json` (readable only by you; set
+`TWIN_HOME` to keep them elsewhere). Each fork funds them, and Twin prints
+their addresses and secret keys when it starts. `twin accounts` prints them
+too. No two installs share keys, and the keys hold nothing on any real
+network: never fund them there.
+
+## Cheat methods
+
+These JSON-RPC methods change Twin's state directly, without a transaction.
+Amounts are integers in the token's smallest unit (stroops for XLM), as
+strings. Contract keys and values are base64 `ScVal` XDR or the JSON the
+Stellar CLI prints (`{"symbol": "Admin"}`).
+
+| Method | Params | What it does |
+|---|---|---|
+| `twin_setBalance` | `address`, `asset` (`native`, or `CODE:ISSUER`), `amount` | An account's XLM, or its trust line balance (created, authorized, if it has none), or a contract's balance in a Stellar asset's contract |
+| `twin_deal` | `token`, `address`, `amount`, `adjustSupply` | A balance in any SEP-41 token. Twin finds the storage entry by trying, and keeps a change only if the token's own `balance()` then returns `amount`. With `adjustSupply`, also moves the total supply when the token has one. Best effort |
+| `twin_setStorage` | `contract`, `key`, `value` (`null` deletes), `durability` (`persistent`, `temporary` or `instance`), `liveUntilLedgerSeq` | One contract storage entry |
+| `twin_setLedgerEntry` | `xdr` (a `LedgerEntry` or `LedgerEntryData`), `liveUntilLedgerSeq` | Any ledger entry |
+| `twin_removeLedgerEntry` | `key` (a `LedgerKey`) | Deletes an entry |
+| `twin_setCode` | `contract`, `wasm` (base64) or `wasmHash` (hex) | Replaces a contract's code, keeping its storage |
+| `twin_impersonate`, `twin_stopImpersonating` | `address` (a `G...` account) | Lets transactions act as that account without its keys (below) |
+| `twin_mine` | `count`, `interval` (seconds) | Closes empty ledgers |
+| `twin_warp` | `ledger`, `time`, `ledgers` or `seconds` | Jumps to a later ledger and time in one ledger. Entries whose TTL runs out expire, and a later transaction must restore them, as on mainnet |
+| `twin_snapshot` | none | Saves the whole state; returns an `id` |
+| `twin_revert` | `id` | Goes back to that snapshot. Like Anvil, it uses up that snapshot and any later ones |
+| `twin_trace` | `hash` | The trace of a transaction Twin applied (below) |
+| `twin_accounts` | none | The dev accounts' addresses |
+| `twin_info` | none | The fork ledger, upstream, entry marks, impersonated accounts and snapshots |
+
+### Acting as any account
+
+After `twin_impersonate`, Twin accepts that account's authorization without
+its keys, and the contracts and the host check everything else as usual.
+
+A transaction whose source, fee-bump source or operation source is
+impersonated needs no signature from that account. For example, acting as
+Circle's USDC issuer to send 100 USDC to `carol`:
+
+```bash
+stellar tx new payment --network twin --build-only \
+  --source-account GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN \
+  --destination carol --amount 1000000000 \
+  --asset USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN \
+  | stellar tx send --network twin
+```
+
+Sequence numbers, fees and balances are checked as usual, and a signature
+the transaction does carry must still be needed (`txBAD_AUTH_EXTRA`
+otherwise).
+When a contract asks the account to authorize a call (`require_auth`), the
+host checks a signature against the account's signers. So Twin signs that
+authorization with a random key of its own and, for that one call, shows the
+host the account with that key added as a signer. The key never reaches
+Twin's stored state, and it is new every time Twin starts. A transaction sent
+by another account can therefore carry an impersonated account's
+authorization unsigned: build it, simulate it, sign the envelope only, and
+send it. `scripts/price_drop.py` does this with the Stellar CLI
+(`--build-only`, `tx simulate`, `tx sign`, `tx send`).
+
+Contract accounts (`C...`) cannot be impersonated yet; use `twin_setCode` to
+swap in code whose `__check_auth` accepts what you need.
+
+### Traces
+
+`twin_trace` returns JSON and a `text` form. The calls, their arguments,
+return values and events come from the host's diagnostic events. The host's
+trace hook gives each call's CPU instructions and memory, and the exact
+nesting even when a call failed and its caller carried on. Fees come from
+the transaction's result and meta.
+
+```
+SUCCESS  tx 9e09…  ledger 66005499
+invoke_contract   [cpu 4,278,397 · mem 1,491,656]
+  ✓ CBAK…QWAO.submit(GCTO…R6PF, GCTO…R6PF, GCTO…R6PF, [{address: GCWV…QJGQ, amount: 100, request_type: 6}, …]) → {collateral: {}, liabilities: {}, supply: {}}
+      event [fill_auction, 0, GCWV…QJGQ] = [GCTO…R6PF, 100, {bid: {EURC: 11650994819}, block: 66005299, lot: {XLM: 202235102608, EURC: 92736585}}]
+    ✓ EURC.transfer(GCTO…R6PF, CBAK…QWAO, 11824279005) → ()   [cpu 106,538 · mem 16,031]
+    ✓ XLM.transfer(CBAK…QWAO, GCTO…R6PF, 202257402962) → ()   [cpu 90,859 · mem 14,079]
+auth
+  transaction source authorized CBAK…QWAO.submit and 1 call(s) under it
+fees (stroops)
+  charged 1315429 · inclusion 100 · resources 33593 non-refundable + 1281736 refundable (rent 1277146) · refunded 197319
+```
+
+## Sending transactions
+
+Twin applies a transaction the moment it arrives. It checks it against the
+ledger it is about to close, as stellar-core would. If the transaction
+fails a check, `sendTransaction` returns `ERROR` with stellar-core's
+`errorResultXdr` and diagnostic events, and nothing is charged. Otherwise
+Twin closes a new ledger holding just that transaction and returns
+`PENDING`. `getTransaction` then finds it, so clients that poll for a result
+work unchanged. A contract that traps, or runs out of a declared resource,
+is applied as `FAILED` and charged, as on mainnet.
+
+Twin uses mainnet's network passphrase, so mainnet contracts behave exactly
+as they do on mainnet. That also means a signature made for Twin is valid on
+mainnet, so Twin has three guards:
+
+- Twin never forwards a transaction anywhere.
+- Every account copied from mainnet has 10^18 added to its sequence number.
+  A transaction built against Twin carries that sequence number, so
+  mainnet rejects it.
+- A Soroban authorization entry carries no sequence number, so the offset
+  does not protect it. Twin therefore refuses any transaction signed by a
+  key that controls a mainnet account: the key's own account exists on
+  mainnet, or the key is a mainnet signer of the account it signs for. This
+  covers transaction signatures and the keys in authorization entries.
+  Keys from `stellar keys generate`, funded by Twin's friendbot, are
+  accepted. `--allow-real-keys` turns the check off, if you accept the risk.
+
+Of the classic operations, Twin applies CreateAccount, Payment (no path
+payments) and ChangeTrust, with stellar-core's checks, result codes, fees
+and CAP-67 events. A transaction with any other classic operation gets the
+JSON-RPC error `-32001`, with a message naming the operation.
+
+## How exact is it?
+
+Stellar RPC cannot read state at a past ledger, so Twin forks at the latest
+ledger and fetches each entry the first time it is read. The fork ledger is
+the ledger at which Twin read the network settings when it started, so those
+settings are exact by construction.
+
+Every entry records the ledger it was last modified in. If that is at or
+before the fork ledger, the value is exactly mainnet's value at the fork, and
+Twin marks it `exact`. If mainnet changed the entry after the fork and before
+Twin first read it, Twin serves the newer value and marks it `unverified`;
+`--strict` refuses those instead. Entries Twin itself writes are marked
+`local`. `twin_info` reports how many entries carry each mark.
+
+Simulation uses soroban-simulation 30.0.1, the crate Stellar RPC 30.0.1 uses,
+and follows Stellar RPC's request checks, auth-mode rules, resource
+adjustments and response fields.
+
+On 15 December 2026, `scripts/compare-demo.sh` forked mainnet at ledger 66001023 and compared eight calls on three mainnet
+contracts (the native XLM token, a stableswap
+pool and a Wasm token). Seven matched mainnet in every field: return value,
+auth, footprint, resources and fee. The eighth, the pool's `get_reserves`,
+differed because mainnet traded against the pool after the fork; the script
+reports such cases as drift and checks them against mainnet's own records.
+That is a sample of eight calls, not a conformance rate.
+
+## What is simulated rather than real
+
+- Friendbot and the cheat methods write entries directly. No transaction is
+  applied, no event is emitted, and XLM or tokens they give do not come from
+  any other account. `twin_deal` with `adjustSupply` keeps a token's total
+  supply in step; the others do not.
+- `twin_mine` and `twin_warp` close empty ledgers. `twin_warp` closes one
+  ledger at the target, so the ledgers it skips have no headers in
+  `getLedgers`. Time moves only forward.
+- `twin_revert` also removes the ledgers and transactions after the snapshot
+  from Twin's history.
+- To act as an impersonated account, Twin adds a signer of its own to that
+  account for the length of one call, as described above. The host runs the
+  checks a real signature gets, and recording-mode simulation already budgets
+  one signature check per authorizing account. The extra signer makes the
+  account entry the host reads slightly larger, so CPU use can differ a
+  little from a real signature's.
+- Each transaction closes a ledger of its own, at the wall-clock time (or
+  one second after the previous ledger, if that is later). Mainnet closes a
+  ledger about every 5 seconds, holding many transactions.
+- Twin keeps no bucket list, so its ledger headers carry the fork ledger's
+  bucket list hash unchanged. Its ledgers have no SCP signatures. Nothing a
+  client reads depends on either.
+- Twin has no hot archive. A persistent entry that mainnet has evicted
+  cannot be read through Stellar RPC, so Twin treats it as absent and cannot
+  restore it.
+- Twin stores an entry's time to live with the entry. Meta shows TTL
+  entries as stellar-core does, but for a TTL Twin has not written, its
+  last-modified ledger is the entry's own last-modified ledger.
+- stellar-core's order of changes within an operation's meta depends on its
+  internal state and cannot be reproduced. For Soroban operations Twin lists
+  them in footprint order (read-only first), each entry followed by its
+  TTL; for classic operations, in the order the operation first touched
+  each entry.
+- Where stellar-core would return `txINTERNAL_ERROR` (a failed state read,
+  for instance), Twin returns a JSON-RPC error instead.
+- `sendTransaction` never returns `DUPLICATE` or `TRY_AGAIN_LATER`, because
+  Twin has no queue. Sending a transaction again after it was applied
+  returns `ERROR` with `txBAD_SEQ`, as mainnet does.
+- `getFeeStats` covers Twin's own ledgers only, so it is all zeros until
+  Twin has applied a transaction.
+- stellar-core 30.0.0 pins soroban-env-host 30.0.0; Twin uses 30.0.1, whose
+  only known difference when enforcing is that it can shorten diagnostic
+  events.
+- `invoke_time_nsecs` in the `core_metrics` diagnostic events is Twin's own
+  timing.
+- `getVersionInfo` names Twin and reports no captive core, since there is none.
+- Stellar RPC seeds the host's random number generator at random for each
+  simulation; Twin derives the seed from the transaction and the ledger, so
+  the same simulation gives the same answer twice.
+- `xdrFormat: "json"` is not supported yet; base64 is.
+- A key mainnet has no entry for is reported as absent, but Twin cannot yet
+  tell whether it existed at the fork and was deleted afterwards.
+- A change that only extends an entry's time to live does not change its
+  last-modified ledger, so Twin does not see it as a change.
+- Twin does not cap a simulation's reads or memory the way Stellar RPC does.
+
+## Existing tools and how Twin differs
+
+- [soroban-fork](https://github.com/lobotomoe/soroban-fork) also forks Soroban
+  state from a live network. When we checked on 14 December 2026, its latest
+  release (0.9.5) was built on soroban-env-host 25. Twin is a separate
+  codebase built during the hackathon; see soroban-fork's README for what it
+  supports.
+- `stellar snapshot create` (Stellar CLI) saves the ledger entries you name, at
+  a ledger you choose, into a file that soroban-sdk tests can load. It is exact
+  at that ledger and works offline, but it runs inside a Rust test rather than
+  as a server, and you choose up front what to include.
+- Twin runs as an RPC server, so any client that speaks Stellar RPC works
+  unchanged, runs the current protocol's host, copies state on demand, and
+  marks how exact each entry is.
+
+## Layout
+
+```
+crates/twin-core        state layers, upstream fetcher, simulation, friendbot,
+                        Twin's ledgers, and applying transactions (apply/)
+crates/twin-rpc         JSON-RPC server
+crates/twin-cli         the twin binary
+examples/counter        a small contract for the demo
+scripts/                the demos and the comparison script
+```
+
+Run the tests with `cargo test`. The unit tests need no network.
+
+## On-chain
+
+Nothing yet. Twin runs on your machine, and transactions applied on a Twin
+are not on any public network.
+
+## License
+
+Apache-2.0.

@@ -1,0 +1,74 @@
+# AGENTS.md
+
+Notes for anyone, human or agent, working in this repository.
+
+## The one demo command
+
+```bash
+./scripts/demo.sh
+```
+
+Needs Rust with the `wasm32v1-none` target (`rustup target add
+wasm32v1-none`), the Stellar CLI, python3, curl and internet access to
+`mainnet.sorobanrpc.com`. Set `TWIN_PORT` if port 8000 is taken. The script
+uses a temporary Stellar CLI config and stops Twin when it exits.
+
+`./scripts/price-drop.sh` is the cheat-method demo: a whale, a 40% XLM
+price drop through the oracle's impersonated admin, and a real Blend
+position liquidated, traced and reverted (steps in `scripts/price_drop.py`).
+
+`./scripts/compare-demo.sh` compares Twin's simulations with mainnet's,
+field by field.
+
+## Build and test
+
+```bash
+cargo build
+cargo test
+cargo fmt --all
+cargo clippy --all-targets
+```
+
+The unit tests need no network. To check fidelity against mainnet, run Twin
+and then `scripts/compare-simulation.py --twin <url> --source <G...> "<CONTRACT> <fn> [args]"`.
+
+## Layout
+
+- `crates/twin-core`: state layers (`state.rs`), upstream client
+  (`upstream.rs`), simulation (`simulate.rs`), network settings
+  (`network.rs`), Twin's own ledgers (`chain.rs`), event filters
+  (`events.rs`), the `Twin` type, friendbot and `send_transaction`
+  (`lib.rs`), the cheat methods (`cheats.rs`), impersonation
+  (`impersonate.rs`) and `twin_trace` (`trace.rs`).
+- `crates/twin-core/src/apply`: applying a transaction. `validate.rs` holds
+  stellar-core's checks in its order, `signatures.rs` its signature
+  algorithm, `fees.rs` resource fees, `soroban.rs` the three Soroban
+  operations and their meta, `classic.rs` the classic subset (CreateAccount,
+  Payment, ChangeTrust; tests in `classic_tests.rs`), `realkeys.rs` the
+  real-key guard, `modules.rs` the compiled-contract cache, `working.rs` the writes of the ledger being
+  closed, and `mod.rs` the order of a ledger close.
+- `crates/twin-rpc`: the JSON-RPC server (axum); `history.rs` serves
+  getTransaction(s), getLedgers and getEvents, `fee_stats.rs` getFeeStats,
+  `cheats.rs` the `twin_*` methods' parameters.
+- `crates/twin-cli`: the `twin` binary; `dev_accounts.rs` makes and keeps
+  the random dev account keys.
+- `examples/counter`: a small contract for the demo. It is its own Cargo
+  workspace, built for wasm with `stellar contract build`.
+
+## Rules of the codebase
+
+- Simulation and execution use the network's own crates
+  (soroban-simulation and soroban-env-host 30.0.1). Applying a transaction
+  follows stellar-core 30: the order of its checks, its result codes, its
+  fees and refunds, and its meta. Where Twin's behaviour differs from
+  stellar-core 30 or Stellar RPC 30.0.1, say so in the README's "What is
+  simulated rather than real" section.
+- Twin never forwards a transaction anywhere. Keep the replay guards (the
+  sequence-number offset and the real-key check) on by default.
+- Every entry Twin serves carries a mark: `exact`, `unverified` or `local`.
+  Do not serve state without one.
+- Twin listens on localhost by default. Keep it that way: the `twin_*`
+  methods have no authentication.
+- Dev account keys are random for each install. Never add fixed or
+  well-known keys.
+- Impersonation must never write Twin's signer into stored state.
