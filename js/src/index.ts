@@ -100,6 +100,8 @@ export interface TwinInfo {
     following: boolean;
     /** The last ledger read. */
     throughLedger: number;
+    /** How many ledgers were left to read at the last look; null before it. */
+    behind: number | null;
     /** How many entries the network has changed since the fork. */
     entriesChanged: number;
     /** Why the last read failed, if it did. Twin keeps trying. */
