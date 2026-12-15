@@ -57,6 +57,10 @@ BORROWERS = [
 ]
 DROP = 40  # percent
 AUCTION_LEDGERS = 200  # a Blend auction's lot is complete after 200 ledgers
+# Blend's errors for a liquidation that would leave the borrower's health
+# above 1.15 or below 1.03.
+LIQUIDATION_TOO_LARGE = "Error(Contract, #1213)"
+LIQUIDATION_TOO_SMALL = "Error(Contract, #1214)"
 
 
 def step(title):
@@ -177,14 +181,24 @@ def describe(rows):
 
 def liquidation_percent(pool, user, bid, lot):
     """The largest liquidation Blend accepts for `user` now, or None."""
-    for percent in (100, 90, 80, 70, 60, 50, 40, 30, 20, 10):
+    least, most, accepted = 1, 100, None
+    percent = most
+    while least <= most:
         try:
             read(pool, "new_auction", ("auction_type", "0"), ("user", user), ("bid", bid),
                  ("lot", lot), ("percent", str(percent)))
-            return percent
-        except CallFailed:
-            continue
-    return None
+            accepted, least = percent, percent + 1
+        except CallFailed as e:
+            if LIQUIDATION_TOO_LARGE in str(e):
+                most = percent - 1
+            elif LIQUIDATION_TOO_SMALL in str(e):
+                least = percent + 1
+            elif "Error(Contract," in str(e):
+                return None  # for another reason, such as an auction already open
+            else:
+                raise
+        percent = (least + most) // 2
+    return accepted
 
 
 def survey(prices):
@@ -256,7 +270,8 @@ def main():
             bid = [a for a, _ in debt]
             lot = [a for a, _ in collateral]
             percent = liquidation_percent(pool, user, bid, lot)
-            print("  %s: Blend accepts a liquidation of up to %s%%" % (short(user), percent))
+            print("  %s: Blend accepts %s" % (
+                short(user), "a liquidation of up to %d%%" % percent if percent else "no liquidation"))
             if percent and target is None and set(bid) == {EURC}:
                 target = (pool, user, bid, lot, percent)
     if target is None:
