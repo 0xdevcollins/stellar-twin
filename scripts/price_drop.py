@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Twin demo: a whale, a 40% XLM price drop, and a real Blend liquidation.
 
-Runs against a Twin forked from mainnet; scripts/price-drop.sh starts one
-and calls this. Every step happens on the Twin. Nothing is sent to mainnet.
+Runs against a Twin forked from mainnet, now or earlier (a recorded fork);
+scripts/price-drop.sh starts one and calls this. Every step happens on the
+Twin. Nothing is sent to mainnet.
 
 1. A whale: twin_setBalance gives a dev account 5,000,000 USDC.
 2. Real Blend borrowers' health on mainnet's own state and prices.
@@ -11,6 +12,7 @@ and calls this. Every step happens on the Twin. Nothing is sent to mainnet.
 4. The borrowers' health again: who can now be liquidated.
 5. A liquidation: auction, 200 ledgers mined, the dev account fills it.
 6. twin_trace of the fill, then twin_revert back to before the drop.
+7. twin_info: how sure Twin is of the entries all this read.
 
 With TWIN_BUNDLE set to a file name, it also saves a bundle of the whole
 rehearsal there before the revert, for a receipt anyone can verify.
@@ -24,6 +26,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import urllib.request
 
 URL = os.environ["TWIN_URL"]
@@ -42,7 +45,7 @@ REFLECTOR = "CAFJZQWSED6YAWZU3GWRTOCNPPCGBN32L7QV43XX5LZLFTK6JLN34DLN"
 
 # Blend v2 pools on mainnet, and borrowers found through the pools' borrow
 # events on mainnet in the week to 15 December 2026. Their positions are read
-# live from the fork.
+# from the fork.
 POOLS = {
     "CBAKAZUEJBAFA2DCGBRS2WKJT3FNIMJBHTFL76AY7XMAVEINQNNIQWAO": "Blend Fixed v2.1",
     "CAJJZSGMMM3PD7N33TAPHGBUGTB43OC73HVIK2L2G6BNGGGYOSSYBXBD": "Blend Fixed v2",
@@ -213,6 +216,20 @@ def survey(prices):
 
 
 def main():
+    # A fork continued later has ledgers to catch up with first.
+    while True:
+        info = rpc("twin_info")
+        follower = info["follower"]
+        if not follower["following"] or follower["error"]:
+            break
+        if follower["behind"] is not None and follower["behind"] < 5:
+            break
+        time.sleep(1)
+    fork = info["forkLedger"]
+    closed = time.gmtime(int(rpc("getLatestLedger")["closeTime"]))
+    print("\nMainnet as it was at ledger %d, closed %s UTC."
+          % (fork, time.strftime("%d %B %Y %H:%M", closed)))
+
     accounts = json.load(open(os.path.join(TWIN_HOME, "dev-accounts.json")))
     whale = accounts[0]
     stellar(["keys", "add", "whale", "--secret-key"], whale["secret"])
@@ -317,12 +334,25 @@ def main():
         subprocess.run([os.environ.get("TWIN_BIN", "./target/release/twin"), "receipt",
                         "--twin", URL, "--out", bundle], check=True)
 
+    if os.environ.get("PAUSE"):
+        input("\nOpen %s/trace to see these transactions in a browser. Enter goes on: " % URL)
+
     step("twin_revert %s: back to before the price drop" % snapshot)
     rpc("twin_revert", {"id": snapshot})
     print("  XLM price from Blend's oracle: ${:.4f}".format(price(XLM) / 1e7))
     factor, collateral, debt = health(pool, user, {})
     print("  %s: health %.2f, %s against %s debt" % (
         short(user), factor, describe(collateral), describe(debt)))
+
+    step("twin_info: how sure Twin is of what this read from mainnet")
+    info = rpc("twin_info")
+    marks, missing = info["marks"], info["notInCache"]
+    print("  %3d exact       not changed on mainnet since the fork" % marks["exact"])
+    print("  %3d recovered   changed since, served as they were at the fork" % marks["recovered"])
+    print("  %3d unverified  Twin cannot prove what they held" % (marks["unverified"] - missing))
+    if missing:
+        print("  %3d not recorded    so taken as absent: they belong to this run's new accounts"
+              "\n                      and its one-time nonces" % missing)
 
 
 if __name__ == "__main__":
