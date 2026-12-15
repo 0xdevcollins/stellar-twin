@@ -140,6 +140,8 @@ export interface Trace {
   fees: { maxFee: string; charged: string; [part: string]: unknown };
   metrics: Record<string, number>;
   diagnostics: unknown[];
+  /** The asset codes of the Stellar asset contracts in it, by contract. */
+  names: Record<string, string>;
   /** The whole trace as text, for a terminal. */
   text: string;
 }

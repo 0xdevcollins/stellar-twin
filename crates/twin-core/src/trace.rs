@@ -466,7 +466,14 @@ impl crate::Twin {
                 .or_insert_with(|| asset_code(&view, id))
                 .clone()
         };
-        build(&record, &names).map(Some)
+        let mut trace = build(&record, &names)?;
+        trace["names"] = known
+            .into_inner()
+            .into_iter()
+            .filter_map(|(id, name)| Some((ScAddress::Contract(id).to_string(), name?.into())))
+            .collect::<serde_json::Map<_, _>>()
+            .into();
+        Ok(Some(trace))
     }
 }
 

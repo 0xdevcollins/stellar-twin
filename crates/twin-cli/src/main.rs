@@ -208,7 +208,7 @@ fn fork(args: ForkArgs) -> Result<()> {
             args.host
         );
     }
-    tracing::info!("serving Stellar RPC at http://{addr}");
+    tracing::info!("serving Stellar RPC at http://{addr}, and traces at http://{addr}/trace");
     tracing::info!("network passphrase: {}", twin.passphrase());
     if !dev.is_empty() {
         tracing::info!(
