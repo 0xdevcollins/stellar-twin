@@ -69,6 +69,9 @@ pub struct LedgerState {
     pub sequence: u32,
     pub hash: String,
     pub close_time: u64,
+    /// Seconds Twin's clock is ahead of the real one, after twin_warp or
+    /// twin_mine moved it.
+    pub ahead: u64,
     pub protocol_version: u32,
     pub base_reserve: u32,
     /// LedgerHeader, base64.
@@ -84,11 +87,22 @@ impl LedgerState {
             sequence: ledger.sequence,
             hash: hex::encode(ledger.hash),
             close_time: ledger.close_time,
+            ahead: ledger.close_time.saturating_sub(real_time()?),
             protocol_version: ledger.header.ledger_version,
             base_reserve: ledger.header.base_reserve,
             header_xdr: ledger.header.to_xdr_base64(DEFAULT_XDR_RW_LIMITS)?,
             metadata_xdr: ledger.close_meta.clone(),
         })
+    }
+
+    /// The time on Twin's clock now, never before this ledger's.
+    ///
+    /// stellar-core closes a ledger every few seconds, each later than the
+    /// last. Twin closes one per transaction, as fast as they come, so
+    /// ledgers within a second share its time: moving the clock on for each
+    /// would soon expire transactions made with the usual 30 second limit.
+    pub fn now(&self) -> Result<u64> {
+        Ok((real_time()? + self.ahead).max(self.close_time))
     }
 }
 
@@ -152,6 +166,7 @@ impl Twin {
             sequence: fork_ledger,
             hash: record.hash,
             close_time: header.header.scp_value.close_time.0,
+            ahead: 0,
             protocol_version: header.header.ledger_version,
             base_reserve: header.header.base_reserve,
             header_xdr: header.header.to_xdr_base64(DEFAULT_XDR_RW_LIMITS)?,
@@ -296,10 +311,7 @@ impl Twin {
         let parent_hash: [u8; 32] = hex::decode(&latest.hash)?
             .try_into()
             .map_err(|_| anyhow!("internal error: bad ledger hash"))?;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_secs();
-        let close_time = now.max(latest.close_time + 1);
+        let close_time = latest.now()?;
         let view = self.view();
         let settings = network::Settings::load(&view)?;
         let impersonating = self.impersonating();
@@ -451,6 +463,13 @@ fn fetch_ledger(upstream: &Upstream, sequence: u32) -> Result<upstream::LedgerRe
     Err(last
         .unwrap()
         .context(format!("reading fork ledger {sequence}")))
+}
+
+/// The computer's clock, in Unix seconds.
+fn real_time() -> Result<u64> {
+    Ok(std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs())
 }
 
 /// A random ed25519 key from the operating system's generator.

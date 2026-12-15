@@ -768,7 +768,7 @@ impl Twin {
         for _ in 0..count {
             let time = match interval {
                 Some(i) => latest.close_time + i.max(1),
-                None => now()?.max(latest.close_time + 1),
+                None => latest.now()?.max(latest.close_time + 1),
             };
             latest = self.close_empty(latest.sequence + 1, time, live)?;
         }
@@ -969,12 +969,6 @@ fn minimum_balance(account: &AccountEntry, base_reserve: u32) -> i64 {
     }
     (2 + i64::from(account.num_sub_entries) + sponsoring - sponsored) * i64::from(base_reserve)
         + selling
-}
-
-fn now() -> Result<u64> {
-    Ok(std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_secs())
 }
 
 fn impersonable(address: &str) -> Result<AccountId> {
