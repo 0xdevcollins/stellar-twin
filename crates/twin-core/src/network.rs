@@ -35,8 +35,8 @@ pub struct Settings {
     pub frozen_keys: Vec<Vec<u8>>,
     /// Transactions allowed to touch frozen keys anyway.
     pub freeze_bypass_txs: Vec<Hash>,
-    /// The latest live Soroban state size the network sampled, in bytes.
-    /// Twin reports it in ledger close meta.
+    /// The average of the live Soroban state sizes the network sampled, in
+    /// bytes. Rent fees depend on it, and ledger close meta reports it.
     pub live_state_size: u64,
 }
 
@@ -102,7 +102,9 @@ impl Settings {
             _ => Vec::new(),
         };
         let live_state_size = match take(entries, ConfigSettingId::LiveSorobanStateSizeWindow) {
-            Ok(ConfigSettingEntry::LiveSorobanStateSizeWindow(w)) => w.last().copied().unwrap_or(0),
+            Ok(ConfigSettingEntry::LiveSorobanStateSizeWindow(w)) if !w.is_empty() => {
+                w.iter().fold(0u64, |sum, size| sum.saturating_add(*size)) / w.len() as u64
+            }
             _ => 0,
         };
         Ok(Self {
