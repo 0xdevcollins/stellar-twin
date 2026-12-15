@@ -14,8 +14,9 @@ unmodified. This package adds two things the SDK does not have:
 
 ## Install
 
-You need Node 22.12 or later and the `twin` binary (`cargo build --release` in
-the repository's root). The package is not on npm, so pack it from this folder:
+You need Node 22.12 or later and `twin`
+([install it](../README.md#install), or run `cargo build --release` in the
+repository's root). The package is not on npm, so pack it from this folder:
 
 ```bash
 npm ci

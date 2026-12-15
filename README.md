@@ -84,7 +84,9 @@ make demo
 It needs Rust 1.84 or later, the Stellar CLI (tested with 30.0.1) and python3.
 Cargo downloads Twin's dependencies the first time; after that nothing needs a
 network. With Docker instead of those three, run `make docker-demo`: it builds
-an image, then runs the demo in a container that has no network at all.
+an image, then runs the demo in a container that has no network at all. If you
+have installed Twin (see "Install"), `make demo TWIN_BIN=twin` runs that one,
+and does not need Rust.
 
 The demo runs on a fork of mainnet recorded in `demo/mainnet.json.gz`:
 
@@ -131,11 +133,33 @@ The Stellar CLI prints stellar.expert and Stellar Lab links after each
 transaction, because Twin uses mainnet's network passphrase. Those
 transactions exist only on your Twin, so the links do not resolve.
 
-By hand:
+### Install
+
+On a Mac or Linux, with an Arm or Intel processor, without compiling anything:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/0xdevcollins/stellar-twin/main/scripts/install.sh | sh
+```
+
+It downloads `twin` from the latest
+[release](https://github.com/0xdevcollins/stellar-twin/releases), checks it
+against the release's checksums, and puts it in `~/.local/bin`. Set
+`TWIN_INSTALL_DIR` or `TWIN_VERSION` to change where, or which release:
+`curl ... | TWIN_VERSION=v0.1.0 sh`. The downloads are not signed with an Apple
+certificate, so a Mac blocks one that you download with a browser; the script's
+runs.
+
+Or build it, with Rust 1.84 or later. Then type `./target/release/twin` in place
+of `twin`:
 
 ```bash
 cargo build --release
-./target/release/twin fork mainnet
+```
+
+### By hand
+
+```bash
+twin fork mainnet
 ```
 
 Then, in another terminal:
@@ -187,8 +211,8 @@ Logging is set with `TWIN_LOG` (for example `TWIN_LOG=debug`).
 ### Keeping a fork
 
 ```bash
-./target/release/twin fork mainnet --cache fork.json.gz            # make one, or continue it
-./target/release/twin fork mainnet --cache fork.json.gz --offline  # without a network
+twin fork mainnet --cache fork.json.gz            # make one, or continue it
+twin fork mainnet --cache fork.json.gz --offline  # without a network
 ```
 
 The file holds the fork ledger and every entry Twin has copied from the
@@ -401,7 +425,7 @@ Those ledgers held 218,838 transactions, of which Twin applies the kinds above
 (70,693); the other 148,145 use classic operations it does not apply.
 
 ```bash
-./target/release/twin conformance --count 50
+twin conformance --count 50
 ```
 
 What this does and does not say:
@@ -446,12 +470,12 @@ running your setup.
 
 ```bash
 # 1. Rehearse on a Twin, then save what it did.
-./target/release/twin receipt --out bundle.json --url https://example.com/bundle.json
+twin receipt --out bundle.json --url https://example.com/bundle.json
 
 # 2. Publish bundle.json there, and post the receipt with the command it prints.
 
 # 3. Anyone can check a receipt by its id.
-./target/release/twin verify 1
+twin verify 1
 ```
 
 Receipt 1 is the liquidation from the demo, run on an earlier fork with
@@ -579,8 +603,9 @@ conformance/            full reports of published conformance runs
 receipts/               the Blend liquidation as a bundle, replayed by the tests
 demo/                   the recorded fork that make demo runs on
 examples/counter        a small contract for make deploy-demo
-scripts/                the demos, and checks against mainnet
+scripts/                the demos, the installer, and checks against mainnet
 Makefile, Dockerfile    the commands above, and the images
+.github/workflows       builds the downloads for each release
 ```
 
 Run the tests with `cargo test`, here and in `contracts/receipts`. They need no
