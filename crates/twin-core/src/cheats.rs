@@ -73,7 +73,7 @@ pub struct WarpTo {
 }
 
 /// Direct writes, made under the writer lock and committed together.
-struct Edit<'t> {
+pub(crate) struct Edit<'t> {
     twin: &'t Twin,
     _writer: MutexGuard<'t, ()>,
     overlay: Overlay,
@@ -82,7 +82,7 @@ struct Edit<'t> {
 }
 
 impl<'t> Edit<'t> {
-    fn begin(twin: &'t Twin) -> Self {
+    pub(crate) fn begin(twin: &'t Twin) -> Self {
         let writer = twin.writer.lock().unwrap();
         let overlay = twin.overlay.read().unwrap().clone();
         Self {
@@ -99,7 +99,11 @@ impl<'t> Edit<'t> {
         self.twin.view_over(self.overlay.clone())
     }
 
-    fn get(&self, key: &LedgerKey) -> Result<Option<StoredEntry>> {
+    pub(crate) fn ledger(&self) -> &LedgerState {
+        &self.ledger
+    }
+
+    pub(crate) fn get(&self, key: &LedgerKey) -> Result<Option<StoredEntry>> {
         self.view().get(key)
     }
 
@@ -136,7 +140,7 @@ impl<'t> Edit<'t> {
     }
 
     /// Writes `data`, stamped with the latest ledger.
-    fn put(
+    pub(crate) fn put(
         &mut self,
         key: LedgerKey,
         data: LedgerEntryData,
@@ -161,7 +165,7 @@ impl<'t> Edit<'t> {
         self.overlay.insert(key, None);
     }
 
-    fn commit(self) {
+    pub(crate) fn commit(self) {
         *self.twin.overlay.write().unwrap() = self.overlay;
     }
 }
@@ -1164,7 +1168,7 @@ fn balance_flags(val: &ScVal) -> Option<(bool, bool)> {
     Some((flag("authorized")?, flag("clawback")?))
 }
 
-fn i128_val(v: i128) -> ScVal {
+pub(crate) fn i128_val(v: i128) -> ScVal {
     ScVal::I128(Int128Parts {
         hi: (v >> 64) as i64,
         lo: v as u64,

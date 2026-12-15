@@ -11,6 +11,7 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use base64::Engine;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::net::SocketAddr;
@@ -378,16 +379,23 @@ async fn friendbot(State(app): State<App>, Query(q): Query<FriendbotQuery>) -> R
     let address = addr.clone();
     let outcome = tokio::task::spawn_blocking(move || twin.friendbot(&address)).await;
     match outcome {
-        Ok(Ok(FriendbotOutcome::Funded)) => (
-            StatusCode::OK,
+        Ok(Ok(FriendbotOutcome::Funded(hash))) => {
+            let chain = app.twin.chain();
+            let Some(tx) = chain.tx(&hash) else {
+                return problem(StatusCode::INTERNAL_SERVER_ERROR, "transaction not found");
+            };
+            // Field names as Horizon's, which testnet's friendbot answers with.
+            let base64 = base64::engine::general_purpose::STANDARD;
             Json(json!({
                 "successful": true,
-                "account": addr,
-                "startingBalance": "10000.0000000",
-                "twin": "Twin wrote this account entry directly; no transaction was applied",
-            })),
-        )
-            .into_response(),
+                "hash": hex::encode(hash),
+                "ledger": tx.ledger,
+                "envelope_xdr": base64.encode(&tx.envelope),
+                "result_xdr": base64.encode(&tx.result),
+                "result_meta_xdr": base64.encode(&tx.meta),
+            }))
+            .into_response()
+        }
         // The wording matches testnet's friendbot, which the Stellar CLI
         // treats as success.
         Ok(Ok(FriendbotOutcome::AlreadyFunded)) => problem(

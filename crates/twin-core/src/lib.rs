@@ -8,6 +8,7 @@ pub mod chain;
 pub mod cheats;
 pub mod events;
 pub mod follow;
+pub mod friendbot;
 pub mod impersonate;
 pub mod network;
 pub mod simulate;
@@ -21,17 +22,17 @@ use follow::ForkHistory;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use soroban_env_host::xdr::{
-    AccountId, LedgerEntry, LedgerEntryData, LedgerEntryExt, LedgerHeader,
-    LedgerHeaderHistoryEntry, LedgerKey, LedgerKeyAccount, ReadXdr, TransactionEnvelope, WriteXdr,
+    AccountId, LedgerHeader, LedgerHeaderHistoryEntry, LedgerKey, ReadXdr, TransactionEnvelope,
+    WriteXdr,
 };
 use soroban_env_host::DEFAULT_XDR_RW_LIMITS;
-use state::{MainnetCopy, Mark, MarkCounts, Overlay, StoredEntry, View};
+use state::{MainnetCopy, MarkCounts, Overlay, StoredEntry, View};
 use std::collections::BTreeSet;
-use std::str::FromStr;
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 use upstream::Upstream;
 
 /// The XDR types Twin uses, re-exported so other crates use the same version.
+pub use friendbot::FriendbotOutcome;
 pub use soroban_env_host::xdr;
 pub use soroban_env_host::DEFAULT_XDR_RW_LIMITS as XDR_LIMITS;
 pub use state::describe_key;
@@ -40,9 +41,6 @@ pub use state::describe_key;
 pub fn host_protocol() -> u32 {
     soroban_env_host::meta::INTERFACE_VERSION.protocol
 }
-
-/// What friendbot gives a new account: 10,000 XLM, as on testnet.
-pub const FRIENDBOT_STARTING_BALANCE: i64 = 10_000 * 10_000_000;
 
 #[derive(Debug, Clone)]
 pub struct TwinConfig {
@@ -128,6 +126,8 @@ pub struct Twin {
     impersonating: RwLock<BTreeSet<AccountId>>,
     /// The key Twin signs with for impersonated accounts: random per run.
     impersonation_key: ed25519_dalek::SigningKey,
+    /// The key of friendbot's account: random per run.
+    friendbot_key: Mutex<ed25519_dalek::SigningKey>,
     /// The dev accounts this Twin was started with.
     dev_accounts: RwLock<Vec<AccountId>>,
 }
@@ -201,6 +201,7 @@ impl Twin {
             snapshots: Mutex::new(Default::default()),
             impersonating: RwLock::new(BTreeSet::new()),
             impersonation_key: random_key()?,
+            friendbot_key: Mutex::new(random_key()?),
             dev_accounts: RwLock::new(Vec::new()),
         })
     }
@@ -255,45 +256,6 @@ impl Twin {
     /// Reads entries through the layers, fetching what Twin has not seen.
     pub fn ledger_entries(&self, keys: &[LedgerKey]) -> Result<Vec<Option<StoredEntry>>> {
         self.view().get_many(keys)
-    }
-
-    /// Creates an account holding [`FRIENDBOT_STARTING_BALANCE`], as testnet's
-    /// friendbot does. Twin writes the account entry directly; no transaction
-    /// is applied.
-    pub fn friendbot(&self, address: &str) -> Result<FriendbotOutcome> {
-        let account_id = AccountId::from_str(address)
-            .map_err(|_| anyhow!("{address:?} is not a Stellar account address (G...)"))?;
-        let key = LedgerKey::Account(LedgerKeyAccount {
-            account_id: account_id.clone(),
-        });
-        // Hold the writer lock across the check and the write, so two calls
-        // for one address cannot both create it, and a transaction being
-        // applied cannot overwrite the new account.
-        let _writer = self.writer.lock().unwrap();
-        let mut overlay = self.overlay.write().unwrap();
-        let existing = View::new(overlay.clone(), self.copy.clone(), false).get(&key)?;
-        if existing.is_some() {
-            return Ok(FriendbotOutcome::AlreadyFunded);
-        }
-        let ledger = self.ledger();
-        let entry = LedgerEntry {
-            last_modified_ledger_seq: ledger.sequence,
-            data: LedgerEntryData::Account(cheats::new_account(
-                account_id,
-                FRIENDBOT_STARTING_BALANCE,
-                ledger.sequence,
-            )),
-            ext: LedgerEntryExt::V0,
-        };
-        overlay.insert(
-            key,
-            Some(StoredEntry {
-                entry: Arc::new(entry),
-                live_until: None,
-                mark: Mark::Local,
-            }),
-        );
-        Ok(FriendbotOutcome::Funded)
     }
 
     /// Checks a transaction and, if it passes, applies it in a new ledger,
@@ -440,12 +402,6 @@ pub enum SendOutcome {
     },
     /// Twin will not apply it, for a reason of Twin's own.
     Refused(String),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FriendbotOutcome {
-    Funded,
-    AlreadyFunded,
 }
 
 /// Upstream may not serve a ledger the moment it closes, so ask a few times.
