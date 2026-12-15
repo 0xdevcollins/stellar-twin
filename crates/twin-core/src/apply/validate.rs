@@ -105,7 +105,7 @@ fn check_envelope(
         return Ok(Err(rejected(0, TransactionResultResult::TxMalformed)));
     }
     let base_fee = i64::from(cx.base_fee);
-    let tx_size = fees::tx_size(frame)?;
+    let tx_size = frame.size;
     let ops = inner_ops(frame);
 
     let Some(fee_bump) = &frame.fee_bump else {

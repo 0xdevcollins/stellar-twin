@@ -4,8 +4,10 @@
 //! The JSON-RPC server lives in `stellar-twin-rpc`.
 
 pub mod apply;
+pub mod bundle;
 pub mod chain;
 pub mod cheats;
+pub mod conformance;
 pub mod events;
 pub mod follow;
 pub mod friendbot;
@@ -115,6 +117,8 @@ pub struct Twin {
     ledger: RwLock<LedgerState>,
     /// Ledgers and transactions Twin closed after the fork.
     chain: RwLock<Chain>,
+    /// Everything that changed the state since the fork, for twin_bundle.
+    journal: RwLock<bundle::Journal>,
     /// Contracts compiled so far, as stellar-core keeps them.
     modules: apply::modules::Modules,
     /// Held by whatever changes state (applying a transaction, friendbot,
@@ -196,6 +200,7 @@ impl Twin {
             copy,
             overlay: RwLock::new(Overlay::new()),
             chain: RwLock::new(Chain::default()),
+            journal: RwLock::new(Default::default()),
             modules: apply::modules::Modules::new()?,
             writer: Mutex::new(()),
             snapshots: Mutex::new(Default::default()),
@@ -325,6 +330,7 @@ impl Twin {
                 network_id: self.network_id,
                 modules: &self.modules,
                 impersonation: impersonation.as_ref(),
+                placement: None,
             },
         )
         .map_err(|e| view.take_failure().unwrap_or(e))?;
@@ -343,7 +349,20 @@ impl Twin {
             .unwrap()
             .push(closed.ledger, vec![closed.record]);
         *self.ledger.write().unwrap() = state;
+        self.log(bundle::Event::Transaction {
+            hash,
+            prng_seed: closed.prng_seed,
+            impersonated: bundle::signers(&frame)
+                .intersection(&impersonating)
+                .cloned()
+                .collect(),
+        });
         Ok(SendOutcome::Pending { hash, latest })
+    }
+
+    /// Adds to the journal. The caller holds the writer lock.
+    fn log(&self, event: bundle::Event) {
+        self.journal.write().unwrap().push_back(Arc::new(event));
     }
 
     /// The fork ledger, upstream, and how many entries carry each mark.

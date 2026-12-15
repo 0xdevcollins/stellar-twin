@@ -141,6 +141,29 @@ pub fn frozen_keys(op: &Operation, source: &AccountId) -> Vec<LedgerKey> {
     }
 }
 
+/// The entries an operation may read: its source and destination, the asset's
+/// issuer, and their trust lines. A superset of [`frozen_keys`].
+pub fn reads(op: &Operation, source: &AccountId) -> Vec<LedgerKey> {
+    let mut keys = vec![account_key(source)];
+    let asset = match &op.body {
+        OperationBody::CreateAccount(c) => {
+            keys.push(account_key(&c.destination));
+            None
+        }
+        OperationBody::Payment(p) => {
+            keys.push(account_key(&account_of(&p.destination)));
+            Some(p.asset.clone())
+        }
+        OperationBody::ChangeTrust(ct) => credit_asset(&ct.line),
+        _ => None,
+    };
+    if let Some(issuer) = asset.as_ref().and_then(issuer_of) {
+        keys.push(account_key(issuer));
+    }
+    keys.extend(frozen_keys(op, source));
+    keys
+}
+
 /// What the classic operations need besides the state.
 pub struct Env<'a> {
     pub network_id: [u8; 32],

@@ -400,6 +400,7 @@ fn run_as(world: &World, env: TransactionEnvelope, impersonating: &[u8]) -> Out 
             network_id: NETWORK,
             modules: &modules,
             impersonation: None,
+            placement: None,
         },
     )
     .unwrap();

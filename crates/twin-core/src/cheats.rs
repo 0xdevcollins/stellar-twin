@@ -6,12 +6,14 @@
 //! close no ledger and record no meta, except twin_mine and twin_warp, which
 //! close empty ledgers.
 
+use crate::bundle::{Event, Journal};
 use crate::chain::{self, sha256, Chain, ClosedLedger};
 use crate::impersonate::Impersonation;
 use crate::network::Settings;
 use crate::state::{describe_key, Mark, Overlay, StoredEntry, View};
 use crate::{simulate, LedgerState, Twin, XDR_LIMITS};
 use anyhow::{anyhow, bail, Context, Result};
+use imbl::ordmap::DiffItem;
 use serde_json::{json, Value};
 use soroban_env_host::xdr::{
     AccountEntry, AccountEntryExt, AccountId, AlphaNum12, AlphaNum4, Asset, AssetCode12,
@@ -48,6 +50,7 @@ pub(crate) struct Saved {
     overlay: Overlay,
     ledger: LedgerState,
     chain: Chain,
+    journal: Journal,
 }
 
 #[derive(Default)]
@@ -166,7 +169,22 @@ impl<'t> Edit<'t> {
     }
 
     pub(crate) fn commit(self) {
-        *self.twin.overlay.write().unwrap() = self.overlay;
+        let mut overlay = self.twin.overlay.write().unwrap();
+        let written: Vec<_> = overlay
+            .diff(&self.overlay)
+            .filter_map(|change| match change {
+                DiffItem::Add(k, v) | DiffItem::Update { new: (k, v), .. } => {
+                    Some((k.clone(), v.clone()))
+                }
+                // An edit never takes a key out of the overlay.
+                DiffItem::Remove(..) => None,
+            })
+            .collect();
+        *overlay = self.overlay;
+        drop(overlay);
+        if !written.is_empty() {
+            self.twin.log(Event::Write(written));
+        }
     }
 }
 
@@ -848,6 +866,10 @@ impl Twin {
         let state = LedgerState::of(&ledger)?;
         self.chain.write().unwrap().push(ledger, Vec::new());
         *self.ledger.write().unwrap() = state.clone();
+        self.log(Event::Close {
+            ledger: sequence,
+            time: close_time,
+        });
         Ok(state)
     }
 
@@ -859,6 +881,7 @@ impl Twin {
             overlay: self.overlay.read().unwrap().clone(),
             ledger: self.ledger(),
             chain: self.chain.read().unwrap().clone(),
+            journal: self.journal.read().unwrap().clone(),
         };
         let mut snapshots = self.snapshots.lock().unwrap();
         snapshots.next += 1;
@@ -880,6 +903,7 @@ impl Twin {
         let ledger = saved.ledger.sequence;
         *self.overlay.write().unwrap() = saved.overlay;
         *self.chain.write().unwrap() = saved.chain;
+        *self.journal.write().unwrap() = saved.journal;
         *self.ledger.write().unwrap() = saved.ledger;
         Ok(json!({"reverted": id, "latestLedger": ledger}))
     }

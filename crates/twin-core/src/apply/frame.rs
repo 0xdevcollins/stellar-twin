@@ -28,6 +28,8 @@ pub struct Frame {
     pub tx: Transaction,
     pub signatures: Vec<DecoratedSignature>,
     pub fee_bump: Option<FeeBump>,
+    /// The size stellar-core charges for.
+    pub size: u32,
 }
 
 pub fn account_of(muxed: &MuxedAccount) -> AccountId {
@@ -76,6 +78,7 @@ impl Frame {
             }
         };
         Ok(Self {
+            size: super::fees::tx_size(&envelope)?,
             envelope,
             hash,
             inner_hash,
