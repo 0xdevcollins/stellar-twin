@@ -12,6 +12,9 @@ and calls this. Every step happens on the Twin. Nothing is sent to mainnet.
 5. A liquidation: auction, 200 ledgers mined, the dev account fills it.
 6. twin_trace of the fill, then twin_revert back to before the drop.
 
+With TWIN_BUNDLE set to a file name, it also saves a bundle of the whole
+rehearsal there before the revert, for a receipt anyone can verify.
+
 Needs: python3 (3.9+), the stellar CLI, TWIN_URL and STELLAR_CONFIG_HOME set,
 and a network called "twin" in that config.
 """
@@ -291,6 +294,13 @@ def main():
 
     step("twin_trace of the fill")
     print(rpc("twin_trace", {"hash": h})["text"])
+
+    bundle = os.environ.get("TWIN_BUNDLE")
+    if bundle:
+        step("twin receipt: a bundle of this rehearsal")
+        sys.stdout.flush()
+        subprocess.run([os.environ.get("TWIN_BIN", "./target/release/twin"), "receipt",
+                        "--twin", URL, "--out", bundle], check=True)
 
     step("twin_revert %s: back to before the price drop" % snapshot)
     rpc("twin_revert", {"id": snapshot})

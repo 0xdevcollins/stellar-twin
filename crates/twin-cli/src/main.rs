@@ -1,5 +1,6 @@
 mod conformance;
 mod dev_accounts;
+mod receipt;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -32,6 +33,12 @@ enum Command {
     /// Replay recent transactions and compare the outcome with the network's
     /// own records.
     Conformance(conformance::Args),
+    /// Save what a running Twin did as a bundle anyone can replay, and print
+    /// the receipt to post for it.
+    Receipt(receipt::MakeArgs),
+    /// Check a posted receipt: its bundle's hashes, the recorded state
+    /// against the real network, and the results by replaying them.
+    Verify(receipt::VerifyArgs),
     /// Print the dev accounts every fork funds, with their secret keys.
     Accounts {
         /// How many to print.
@@ -93,6 +100,8 @@ fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Fork(args) => fork(args),
         Command::Conformance(args) => conformance::run(args),
+        Command::Receipt(args) => receipt::make(args),
+        Command::Verify(args) => receipt::verify(args),
         Command::Accounts { count } => accounts(count),
     }
 }

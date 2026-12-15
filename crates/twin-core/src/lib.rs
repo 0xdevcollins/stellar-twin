@@ -13,6 +13,7 @@ pub mod follow;
 pub mod friendbot;
 pub mod impersonate;
 pub mod network;
+pub mod receipt;
 pub mod simulate;
 pub mod state;
 pub mod trace;
