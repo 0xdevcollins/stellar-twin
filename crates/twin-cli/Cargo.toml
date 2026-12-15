@@ -1,0 +1,24 @@
+[package]
+name = "stellar-twin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "A writable copy of Stellar mainnet that speaks the standard Stellar RPC"
+
+[[bin]]
+name = "twin"
+path = "src/main.rs"
+
+[dependencies]
+stellar-twin-core = { path = "../twin-core" }
+stellar-twin-rpc = { path = "../twin-rpc" }
+anyhow.workspace = true
+tokio.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ed25519-dalek.workspace = true
+stellar-strkey.workspace = true
+getrandom.workspace = true
