@@ -56,6 +56,15 @@ for simulation, or `scripts/check-recovery.py --twin <url>` right after the
 fork for recovered entries. The public endpoint limits how often it can be
 called, so leave a minute between runs, or set `TWIN_RPC` to your own.
 
+## Releases
+
+Pushing a tag `v<version>`, the version in `Cargo.toml`, runs
+`.github/workflows/release.yml`. It builds Twin for Mac and Linux, on Arm and
+Intel (`scripts/package.sh`), runs `make demo` with each build, and publishes
+them as a GitHub release if all pass. `scripts/install.sh` installs from there,
+so keep its file names and the workflow's the same. To try a build without a
+release, run `./scripts/package.sh <target>`.
+
 ## Layout
 
 - `crates/twin-core`: state layers (`state.rs`), upstream client
