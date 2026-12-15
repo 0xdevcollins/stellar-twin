@@ -35,6 +35,7 @@ struct App {
 pub fn router(twin: Arc<Twin>, origins: Origins) -> Router {
     Router::new()
         .route("/", post(rpc).get(index))
+        .route("/trace", get(trace_page))
         .route("/friendbot", get(friendbot).post(friendbot))
         .route("/friendbot/", get(friendbot).post(friendbot))
         .with_state(App { twin })
@@ -47,19 +48,49 @@ pub fn router(twin: Arc<Twin>, origins: Origins) -> Router {
 pub async fn serve(twin: Arc<Twin>, addr: SocketAddr, origins: Origins) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, router(twin, origins))
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
+        .with_graceful_shutdown(stopped())
         .await?;
     Ok(())
+}
+
+/// Returns on Ctrl-C, or when asked to stop, as `kill` and `docker stop` do.
+async fn stopped() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let Ok(mut terminate) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = terminate.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 async fn index(State(app): State<App>) -> Json<Value> {
     Json(json!({
         "twin": env!("CARGO_PKG_VERSION"),
         "about": "A writable copy of a Stellar network. POST JSON-RPC here.",
+        "traces": "/trace",
         "info": app.twin.info().unwrap_or_default(),
     }))
+}
+
+/// The trace viewer: a page that reads this Twin's transactions over its own
+/// JSON-RPC. The policy lets it talk to nothing else.
+async fn trace_page() -> impl IntoResponse {
+    let policy = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; \
+                  connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+    (
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CONTENT_SECURITY_POLICY, policy),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        include_str!("trace.html"),
+    )
 }
 
 async fn rpc(State(app): State<App>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
@@ -456,4 +487,35 @@ fn host_of(headers: &HeaderMap) -> String {
         .and_then(|h| h.to_str().ok())
         .unwrap_or("127.0.0.1:8000")
         .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What the page shows comes from contracts, so it must never be read as
+    /// HTML, and the page must work without the internet.
+    #[tokio::test]
+    async fn the_trace_page_is_self_contained_and_sets_only_text() {
+        let response = trace_page().await.into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let policy = response.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap();
+        assert!(policy.starts_with("default-src 'none'"), "{policy}");
+
+        let page = include_str!("trace.html");
+        for unsafe_or_remote in [
+            "innerHTML",
+            "outerHTML",
+            "insertAdjacentHTML",
+            "document.write",
+            "eval(",
+            "http://",
+            "https://",
+            " src=",
+        ] {
+            assert!(!page.contains(unsafe_or_remote), "{unsafe_or_remote}");
+        }
+    }
 }

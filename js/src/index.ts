@@ -75,7 +75,11 @@ export interface Impersonation {
 export interface TwinInfo {
   forkLedger: number;
   latestLedger: number;
-  upstream: string;
+  /** null when Twin is offline. */
+  upstream: string | null;
+  /** The file that keeps what Twin copied, if it was started with one. */
+  cache: string | null;
+  offline: boolean;
   networkPassphrase: string;
   protocolVersion: number;
   hostProtocolVersion: number;
@@ -88,12 +92,16 @@ export interface TwinInfo {
   snapshots: number;
   marks: { exact: number; recovered: number; unverified: number; local: number };
   absentKeys: number;
+  /** Keys an offline Twin was asked for that its cache does not hold. */
+  notInCache: number;
   upstreamCalls: number;
   /** Twin reads the ledgers the network closes after the fork, unless told not to. */
   follower: {
     following: boolean;
     /** The last ledger read. */
     throughLedger: number;
+    /** How many ledgers were left to read at the last look; null before it. */
+    behind: number | null;
     /** How many entries the network has changed since the fork. */
     entriesChanged: number;
     /** Why the last read failed, if it did. Twin keeps trying. */
@@ -132,6 +140,8 @@ export interface Trace {
   fees: { maxFee: string; charged: string; [part: string]: unknown };
   metrics: Record<string, number>;
   diagnostics: unknown[];
+  /** The asset codes of the Stellar asset contracts in it, by contract. */
+  names: Record<string, string>;
   /** The whole trace as text, for a terminal. */
   text: string;
 }

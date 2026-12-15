@@ -7,7 +7,7 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::de::DeserializeOwned;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -19,7 +19,8 @@ const ATTEMPTS: u32 = 4;
 
 pub struct Upstream {
     url: String,
-    client: reqwest::blocking::Client,
+    /// None for a Twin that is offline: every call is then an error.
+    client: Option<reqwest::blocking::Client>,
     next_id: AtomicU64,
     calls: AtomicU64,
 }
@@ -31,7 +32,7 @@ pub struct NetworkInfo {
     pub protocol_version: u32,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LedgerRecord {
     pub hash: String,
@@ -87,12 +88,27 @@ impl Upstream {
             .context("building the HTTP client")?;
         Ok(Self {
             url: url.trim_end_matches('/').to_string(),
-            client,
+            client: Some(client),
             next_id: AtomicU64::new(1),
             calls: AtomicU64::new(0),
         })
     }
 
+    /// For a Twin that must not use the network.
+    pub fn offline() -> Self {
+        Self {
+            url: String::new(),
+            client: None,
+            next_id: AtomicU64::new(1),
+            calls: AtomicU64::new(0),
+        }
+    }
+
+    pub fn is_offline(&self) -> bool {
+        self.client.is_none()
+    }
+
+    /// Empty when offline.
     pub fn url(&self) -> &str {
         &self.url
     }
@@ -114,6 +130,9 @@ impl Upstream {
     /// `error` object unchanged, so Twin can pass history it does not hold
     /// straight through to the client.
     pub fn forward(&self, method: &str, params: Value) -> Result<Result<Value, Value>> {
+        let Some(client) = &self.client else {
+            bail!("Twin is offline, so it cannot ask the network for {method}");
+        };
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let body = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         let mut last_error = anyhow!("no attempt made");
@@ -122,7 +141,7 @@ impl Upstream {
                 std::thread::sleep(Duration::from_millis(250 * 2u64.pow(attempt)));
             }
             self.calls.fetch_add(1, Ordering::Relaxed);
-            let response = match self.client.post(&self.url).json(&body).send() {
+            let response = match client.post(&self.url).json(&body).send() {
                 Ok(r) => r,
                 Err(e) => {
                     last_error = anyhow!(e).context(format!("{method} to {}", self.url));

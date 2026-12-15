@@ -11,7 +11,7 @@
 
 use super::frame::Frame;
 use super::validate::account_key;
-use crate::state::MainnetCopy;
+use crate::state::{MainnetCopy, Mark};
 use anyhow::Result;
 use soroban_env_host::xdr::{
     AccountId, LedgerEntryData, OperationBody, Preconditions, PublicKey, ScAddress, ScVal,
@@ -100,8 +100,10 @@ pub fn replayable(
     if impersonating.contains(&frame.source()) {
         return Ok(None);
     }
+    // An account Twin only has not heard of, as when it is offline, may
+    // still exist.
     let found = copy.get_many(&[account_key(&frame.source())])?;
-    if found[0].entry.is_none() {
+    if found[0].entry.is_none() && found[0].mark != Mark::Unverified {
         return Ok(None);
     }
     Ok(Some(format!(
@@ -371,5 +373,12 @@ mod tests {
         assert!(!refused(0, &impersonated, &on_mainnet));
         let new_account = MainnetCopy::recorded(1, [(key, None)]);
         assert!(!refused(0, &nobody, &new_account));
+        // Offline, an account Twin has not heard of may be on mainnet.
+        let offline = MainnetCopy::new(
+            std::sync::Arc::new(crate::upstream::Upstream::offline()),
+            std::sync::Arc::new(crate::follow::ForkHistory::new(1, false)),
+            false,
+        );
+        assert!(refused(0, &nobody, &offline));
     }
 }

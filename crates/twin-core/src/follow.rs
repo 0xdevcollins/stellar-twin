@@ -77,6 +77,9 @@ struct Record {
     entries: Changes<Box<[u8]>>,
     /// The ledger each entry lives until.
     ttls: Changes<u32>,
+    /// How many closed ledgers there were left to read at the last look. None
+    /// before the first.
+    behind: Option<u32>,
     /// The newest ledger a reader is waiting for.
     wanted: u32,
     failures: u32,
@@ -119,6 +122,7 @@ impl ForkHistory {
                 through: fork,
                 entries: HashMap::new(),
                 ttls: HashMap::new(),
+                behind: None,
                 wanted: 0,
                 failures: 0,
                 error: None,
@@ -238,6 +242,7 @@ impl ForkHistory {
         json!({
             "following": self.following,
             "throughLedger": record.through,
+            "behind": record.behind,
             "entriesChanged": record.entries.len(),
             "error": record.error,
         })
@@ -302,8 +307,8 @@ impl ForkHistory {
     }
 
     /// Reads the ledgers that closed since the last one read, up to
-    /// [`BATCH`] of them. Returns whether there are more to read now.
-    fn advance(&self, upstream: &Upstream) -> Result<bool> {
+    /// [`BATCH`] of them. Returns how many more there are to read now.
+    fn advance(&self, upstream: &Upstream) -> Result<u32> {
         let (next, wanted) = {
             let record = self.record.lock().unwrap();
             (record.through + 1, record.wanted)
@@ -322,7 +327,7 @@ impl ForkHistory {
             health.latest_ledger
         };
         if latest < next {
-            return Ok(false);
+            return Ok(0);
         }
         let page = upstream.ledgers(next, BATCH.min(latest - next + 1))?;
         if page.is_empty() {
@@ -333,7 +338,7 @@ impl ForkHistory {
                 .with_context(|| format!("decoding ledger {}", ledger.sequence))?;
             self.record(&meta)?;
         }
-        Ok(page.last().is_some_and(|l| l.sequence < latest))
+        Ok(page.last().map_or(0, |l| latest.saturating_sub(l.sequence)))
     }
 
     /// Sleeps until `pause` has passed or a reader wants a newer ledger.
@@ -345,17 +350,18 @@ impl ForkHistory {
             .unwrap();
     }
 
-    fn note_outcome(&self, error: Option<&anyhow::Error>) {
+    fn note_outcome(&self, outcome: &Result<u32>) {
         let mut record = self.record.lock().unwrap();
-        match error {
-            None => {
+        match outcome {
+            Ok(left) => {
+                record.behind = Some(*left);
                 if record.failures >= GIVE_UP_AFTER {
                     tracing::info!("following the network again");
                 }
                 record.failures = 0;
                 record.error = None;
             }
-            Some(e) => {
+            Err(e) => {
                 record.failures += 1;
                 record.wanted = 0;
                 record.error = Some(format!("{e:#}"));
@@ -388,14 +394,31 @@ pub fn start(history: &Arc<ForkHistory>, url: &str) -> Result<()> {
 
 fn run(history: Weak<ForkHistory>, upstream: Upstream) {
     let mut read_one = false;
+    let mut behind = false;
     while let Some(history) = history.upgrade() {
         let before = history.through();
         let outcome = history.advance(&upstream);
-        history.note_outcome(outcome.as_ref().err());
+        history.note_outcome(&outcome);
         read_one |= history.through() > before;
         match outcome {
-            Ok(true) => {}
-            Ok(false) => {
+            Ok(left @ 1..) => {
+                // So for a fork continued later, hardly ever for a new one.
+                if !behind && left > NEAR {
+                    tracing::info!(
+                        "reading the {left} ledgers the network closed since the fork; until \
+                         then, entries that it changed since cannot be recovered"
+                    );
+                    behind = true;
+                }
+            }
+            Ok(0) => {
+                if behind {
+                    tracing::info!(
+                        "caught up with the network, at ledger {}",
+                        history.through()
+                    );
+                    behind = false;
+                }
                 history.pause(if read_one { AFTER_LEDGER } else { POLL });
                 read_one = false;
             }
