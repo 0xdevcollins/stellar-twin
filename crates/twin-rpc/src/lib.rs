@@ -4,6 +4,7 @@
 mod cheats;
 mod fee_stats;
 mod history;
+mod origins;
 
 use anyhow::Result;
 use axum::extract::{Query, State};
@@ -12,6 +13,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine;
+pub use origins::Origins;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::net::SocketAddr;
@@ -30,17 +32,21 @@ struct App {
     twin: Arc<Twin>,
 }
 
-pub fn router(twin: Arc<Twin>) -> Router {
+pub fn router(twin: Arc<Twin>, origins: Origins) -> Router {
     Router::new()
         .route("/", post(rpc).get(index))
         .route("/friendbot", get(friendbot).post(friendbot))
         .route("/friendbot/", get(friendbot).post(friendbot))
         .with_state(App { twin })
+        .layer(axum::middleware::from_fn_with_state(
+            origins,
+            origins::check,
+        ))
 }
 
-pub async fn serve(twin: Arc<Twin>, addr: SocketAddr) -> Result<()> {
+pub async fn serve(twin: Arc<Twin>, addr: SocketAddr, origins: Origins) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, router(twin))
+    axum::serve(listener, router(twin, origins))
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
         })

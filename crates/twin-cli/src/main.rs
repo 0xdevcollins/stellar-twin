@@ -64,6 +64,10 @@ struct ForkArgs {
     /// so Twin refuses them unless you pass this.
     #[arg(long)]
     allow_real_keys: bool,
+    /// Also answer web pages from this origin, such as https://example.com,
+    /// or * for any site. Pages on localhost are always answered. Repeatable.
+    #[arg(long, value_name = "ORIGIN")]
+    allow_origin: Vec<String>,
     /// How many dev accounts to fund. Their keys are random, made once per
     /// install; `twin accounts` prints them.
     #[arg(long, default_value_t = 10)]
@@ -173,5 +177,6 @@ fn fork(args: ForkArgs) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    runtime.block_on(stellar_twin_rpc::serve(Arc::new(twin), addr))
+    let origins = stellar_twin_rpc::Origins::new(args.allow_origin);
+    runtime.block_on(stellar_twin_rpc::serve(Arc::new(twin), addr, origins))
 }
