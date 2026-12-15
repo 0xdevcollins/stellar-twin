@@ -1,0 +1,171 @@
+mod dev_accounts;
+
+use anyhow::{bail, Context, Result};
+use clap::{Parser, Subcommand};
+use std::net::{IpAddr, SocketAddr};
+use std::str::FromStr;
+use std::sync::Arc;
+use std::time::Duration;
+use stellar_twin_core::state::SEQUENCE_OFFSET;
+use stellar_twin_core::xdr::AccountId;
+use stellar_twin_core::{host_protocol, Twin, TwinConfig};
+
+const MAINNET_RPC: &str = "https://mainnet.sorobanrpc.com";
+const TESTNET_RPC: &str = "https://soroban-testnet.stellar.org";
+
+#[derive(Parser)]
+#[command(
+    name = "twin",
+    version,
+    about = "A writable copy of Stellar mainnet that speaks the standard Stellar RPC"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Fork a network at its latest ledger and serve the copy over JSON-RPC.
+    Fork(ForkArgs),
+    /// Print the dev accounts every fork funds, with their secret keys.
+    Accounts {
+        /// How many to print.
+        #[arg(long, default_value_t = 10)]
+        count: usize,
+    },
+}
+
+#[derive(clap::Args)]
+struct ForkArgs {
+    /// The network to fork: mainnet or testnet.
+    #[arg(default_value = "mainnet")]
+    network: String,
+    /// The Stellar RPC endpoint to fork from. Defaults to a public endpoint
+    /// for the network.
+    #[arg(long, env = "TWIN_RPC")]
+    rpc: Option<String>,
+    /// Address to listen on. Cheat methods have no authentication, so Twin
+    /// listens on localhost unless you change this.
+    #[arg(long, default_value = "127.0.0.1")]
+    host: IpAddr,
+    #[arg(long, default_value_t = 8000)]
+    port: u16,
+    /// Refuse to serve entries Twin cannot prove are exact at the fork ledger.
+    #[arg(long)]
+    strict: bool,
+    /// Accept signatures from keys that control accounts on mainnet. A
+    /// signature made for Twin with such a key could be replayed on mainnet,
+    /// so Twin refuses them unless you pass this.
+    #[arg(long)]
+    allow_real_keys: bool,
+    /// How many dev accounts to fund. Their keys are random, made once per
+    /// install; `twin accounts` prints them.
+    #[arg(long, default_value_t = 10)]
+    dev_accounts: usize,
+    /// XLM each dev account starts with.
+    #[arg(long, default_value_t = 10_000)]
+    dev_balance: i64,
+}
+
+fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_env("TWIN_LOG")
+                .unwrap_or_else(|_| "info".into()),
+        )
+        .with_target(false)
+        .init();
+    match Cli::parse().command {
+        Command::Fork(args) => fork(args),
+        Command::Accounts { count } => accounts(count),
+    }
+}
+
+fn accounts(count: usize) -> Result<()> {
+    let accounts = dev_accounts::load(count)?;
+    println!(
+        "Dev accounts (keys in {}):",
+        dev_accounts::path()?.display()
+    );
+    for (i, a) in accounts.iter().enumerate() {
+        println!("({i}) {}  {}", a.address, a.secret);
+    }
+    println!(
+        "These keys are random and local to this install. They hold nothing on any real \
+         network; never fund them there."
+    );
+    Ok(())
+}
+
+fn fork(args: ForkArgs) -> Result<()> {
+    let upstream_url = match (&args.rpc, args.network.as_str()) {
+        (Some(url), _) => url.clone(),
+        (None, "mainnet") => MAINNET_RPC.to_string(),
+        (None, "testnet") => TESTNET_RPC.to_string(),
+        (None, other) => bail!("unknown network {other:?}; use mainnet or testnet, or pass --rpc"),
+    };
+    let addr = SocketAddr::new(args.host, args.port);
+    // Binding can succeed beside a server already listening on every
+    // interface, and would then take its local traffic. Refuse instead.
+    let probe = if args.host.is_unspecified() {
+        SocketAddr::from(([127, 0, 0, 1], args.port))
+    } else {
+        addr
+    };
+    if std::net::TcpStream::connect_timeout(&probe, Duration::from_millis(300)).is_ok() {
+        bail!(
+            "something is already listening on port {}; stop it or pass --port",
+            args.port
+        );
+    }
+    tracing::info!("forking {} from {upstream_url}", args.network);
+    let twin = Twin::fork(TwinConfig {
+        upstream_url,
+        strict: args.strict,
+        allow_real_keys: args.allow_real_keys,
+        sequence_offset: SEQUENCE_OFFSET,
+    })
+    .context("starting the fork")?;
+    let dev = dev_accounts::load(args.dev_accounts)?;
+    let ids = dev
+        .iter()
+        .map(|a| AccountId::from_str(&a.address))
+        .collect::<Result<Vec<_>, _>>()?;
+    let balance = args
+        .dev_balance
+        .checked_mul(10_000_000)
+        .context("--dev-balance is too large")?;
+    twin.create_accounts(&ids, balance)
+        .context("funding the dev accounts")?;
+    let fork = twin.fork_ledger();
+    tracing::info!(
+        "forked at ledger {} (protocol {}, host protocol {})",
+        fork.sequence,
+        fork.protocol_version,
+        host_protocol()
+    );
+    if !args.host.is_loopback() {
+        tracing::warn!(
+            "listening on {}: anyone who can reach this address can use Twin's methods",
+            args.host
+        );
+    }
+    tracing::info!("serving Stellar RPC at http://{addr}");
+    tracing::info!("network passphrase: {}", twin.passphrase());
+    if !dev.is_empty() {
+        tracing::info!(
+            "dev accounts, {} XLM each (keys in {}):",
+            args.dev_balance,
+            dev_accounts::path()?.display()
+        );
+        for (i, a) in dev.iter().enumerate() {
+            tracing::info!("  ({i}) {}  {}", a.address, a.secret);
+        }
+    }
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(stellar_twin_rpc::serve(Arc::new(twin), addr))
+}
