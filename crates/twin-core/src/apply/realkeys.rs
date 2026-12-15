@@ -14,8 +14,8 @@ use super::validate::account_key;
 use crate::state::MainnetCopy;
 use anyhow::Result;
 use soroban_env_host::xdr::{
-    AccountId, LedgerEntryData, OperationBody, PublicKey, ScAddress, ScVal, SignerKey,
-    SorobanAuthorizationEntry, SorobanCredentials, SorobanDelegateSignature, Uint256,
+    AccountId, LedgerEntryData, OperationBody, Preconditions, PublicKey, ScAddress, ScVal,
+    SignerKey, SorobanAuthorizationEntry, SorobanCredentials, SorobanDelegateSignature, Uint256,
 };
 use std::collections::BTreeSet;
 
@@ -76,6 +76,40 @@ pub fn check(
         }
     }
     Ok(None)
+}
+
+/// Returns why the transaction is refused, if mainnet could accept it too.
+///
+/// Copied accounts have higher sequence numbers on Twin, so mainnet normally
+/// rejects a transaction made for one. But a transaction can name the lowest
+/// sequence number it accepts (minSeqNum), and then any from there up to its
+/// own is valid, mainnet's included.
+pub fn replayable(
+    frame: &Frame,
+    impersonating: &BTreeSet<AccountId>,
+    copy: &MainnetCopy,
+    offset: i64,
+) -> Result<Option<String>> {
+    let Preconditions::V2(cond) = &frame.tx.cond else {
+        return Ok(None);
+    };
+    let Some(min) = cond.min_seq_num.as_ref().filter(|min| min.0 < offset) else {
+        return Ok(None);
+    };
+    // Without the account's own signatures, mainnet rejects it anyway.
+    if impersonating.contains(&frame.source()) {
+        return Ok(None);
+    }
+    let found = copy.get_many(&[account_key(&frame.source())])?;
+    if found[0].entry.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "Twin refused this transaction: its minimum sequence number, {}, is low enough for \
+         mainnet to accept the transaction too. Twin adds {offset} to the sequence numbers of \
+         accounts it copies; set a minimum at or above that.",
+        min.0
+    )))
 }
 
 fn refusal(key: &[u8; 32], owner: Option<&[u8; 32]>) -> String {
@@ -269,5 +303,73 @@ mod tests {
             &mut keys,
         );
         assert!(signed_for.is_empty() && keys.is_empty());
+    }
+
+    /// An unsigned transaction from account 1 that accepts sequence
+    /// numbers from `min` up.
+    fn from_min_sequence(min: i64) -> Frame {
+        use soroban_env_host::xdr::{
+            BumpSequenceOp, Duration, Memo, MuxedAccount, Operation, PreconditionsV2,
+            SequenceNumber, Transaction, TransactionEnvelope, TransactionExt,
+            TransactionV1Envelope,
+        };
+        let tx = Transaction {
+            source_account: MuxedAccount::Ed25519(Uint256([1; 32])),
+            fee: 100,
+            seq_num: SequenceNumber(i64::MAX),
+            cond: Preconditions::V2(PreconditionsV2 {
+                time_bounds: None,
+                ledger_bounds: None,
+                min_seq_num: Some(SequenceNumber(min)),
+                min_seq_age: Duration(0),
+                min_seq_ledger_gap: 0,
+                extra_signers: Default::default(),
+            }),
+            memo: Memo::None,
+            operations: vec![Operation {
+                source_account: None,
+                body: OperationBody::BumpSequence(BumpSequenceOp {
+                    bump_to: SequenceNumber(0),
+                }),
+            }]
+            .try_into()
+            .unwrap(),
+            ext: TransactionExt::V0,
+        };
+        let envelope = TransactionEnvelope::Tx(TransactionV1Envelope {
+            tx,
+            signatures: Default::default(),
+        });
+        Frame::new(envelope, [0; 32]).unwrap()
+    }
+
+    #[test]
+    fn refuses_a_minimum_sequence_mainnet_would_accept() {
+        let offset = crate::state::SEQUENCE_OFFSET;
+        let entry = crate::state::StoredEntry {
+            entry: std::sync::Arc::new(soroban_env_host::xdr::LedgerEntry {
+                last_modified_ledger_seq: 1,
+                data: LedgerEntryData::Account(crate::cheats::new_account(account(&[1; 32]), 1, 1)),
+                ext: Default::default(),
+            }),
+            live_until: None,
+            mark: crate::state::Mark::Exact,
+        };
+        let key = account_key(&account(&[1; 32]));
+        let on_mainnet = MainnetCopy::recorded(1, [(key.clone(), Some(entry))]);
+        let nobody = BTreeSet::new();
+        let refused = |min, acting: &BTreeSet<AccountId>, copy: &MainnetCopy| {
+            replayable(&from_min_sequence(min), acting, copy, offset)
+                .unwrap()
+                .is_some()
+        };
+        assert!(refused(0, &nobody, &on_mainnet));
+        assert!(refused(offset - 1, &nobody, &on_mainnet));
+        assert!(!refused(offset, &nobody, &on_mainnet));
+        // Mainnet rejects it without the account's signature, or the account.
+        let impersonated = BTreeSet::from([account(&[1; 32])]);
+        assert!(!refused(0, &impersonated, &on_mainnet));
+        let new_account = MainnetCopy::recorded(1, [(key, None)]);
+        assert!(!refused(0, &nobody, &new_account));
     }
 }

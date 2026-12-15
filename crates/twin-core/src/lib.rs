@@ -299,6 +299,14 @@ impl Twin {
             }
             Err(e) => return Err(view.take_failure().unwrap_or(e)),
         };
+        if let Some(why) = apply::realkeys::replayable(
+            &frame,
+            &impersonating,
+            &self.copy,
+            self.config.sequence_offset,
+        )? {
+            return Ok(SendOutcome::Refused(why));
+        }
         if !self.config.allow_real_keys {
             if let Some(why) = apply::realkeys::check(&frame, &checked.signer_keys, &self.copy)? {
                 return Ok(SendOutcome::Refused(why));
