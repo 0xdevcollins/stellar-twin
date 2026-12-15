@@ -2,7 +2,7 @@
 # 8000 is taken: make demo TWIN_PORT=8010
 # Set PAUSE=1 to stop before the revert and open the trace page.
 
-.PHONY: demo demo-live deploy-demo verify record-demo test check
+.PHONY: demo demo-live docker-demo deploy-demo verify record-demo test check
 
 # A price drop and a real Blend liquidation, on the recorded fork of mainnet
 # in demo/. Needs no connection to mainnet.
@@ -12,6 +12,11 @@ demo:
 # The same on a new fork, at mainnet's latest ledger.
 demo-live:
 	./scripts/price-drop.sh
+
+# The same as make demo, in a container without a network. Needs only Docker.
+docker-demo:
+	docker build --target demo -t twin-demo .
+	docker run --rm --network none twin-demo
 
 # Deploy and call a contract with the Stellar CLI, on a new fork.
 deploy-demo:
