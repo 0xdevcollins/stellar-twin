@@ -4,6 +4,7 @@ use super::frame::Frame;
 use super::modules::Modules;
 use super::validate::{self, account_key, Context};
 use super::{apply, classic, Closed, Closing};
+use crate::follow::ForkHistory;
 use crate::network::Settings;
 use crate::state::{MainnetCopy, Mark, Overlay, StoredEntry, View};
 use crate::upstream::Upstream;
@@ -170,7 +171,15 @@ impl World {
             }
         }
         let upstream = Arc::new(Upstream::new("http://127.0.0.1:9").unwrap());
-        View::new(overlay, Arc::new(MainnetCopy::new(upstream, LEDGER)), false)
+        View::new(
+            overlay,
+            Arc::new(MainnetCopy::new(
+                upstream,
+                Arc::new(ForkHistory::new(LEDGER, false)),
+                false,
+            )),
+            false,
+        )
     }
 }
 

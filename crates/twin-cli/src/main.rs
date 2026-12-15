@@ -54,6 +54,11 @@ struct ForkArgs {
     /// Refuse to serve entries Twin cannot prove are exact at the fork ledger.
     #[arg(long)]
     strict: bool,
+    /// Do not read the ledgers the network closes after the fork. Saves
+    /// bandwidth, but entries that change after the fork are then served as
+    /// they are when read, marked unverified.
+    #[arg(long)]
+    no_follow: bool,
     /// Accept signatures from keys that control accounts on mainnet. A
     /// signature made for Twin with such a key could be replayed on mainnet,
     /// so Twin refuses them unless you pass this.
@@ -125,6 +130,7 @@ fn fork(args: ForkArgs) -> Result<()> {
         strict: args.strict,
         allow_real_keys: args.allow_real_keys,
         sequence_offset: SEQUENCE_OFFSET,
+        follow: !args.no_follow,
     })
     .context("starting the fork")?;
     let dev = dev_accounts::load(args.dev_accounts)?;

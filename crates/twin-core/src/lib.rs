@@ -7,6 +7,7 @@ pub mod apply;
 pub mod chain;
 pub mod cheats;
 pub mod events;
+pub mod follow;
 pub mod impersonate;
 pub mod network;
 pub mod simulate;
@@ -16,12 +17,12 @@ pub mod upstream;
 
 use anyhow::{anyhow, bail, Context, Result};
 use chain::Chain;
+use follow::ForkHistory;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use soroban_env_host::xdr::{
-    AccountId, ConfigSettingId, LedgerEntry, LedgerEntryData, LedgerEntryExt, LedgerHeader,
-    LedgerHeaderHistoryEntry, LedgerKey, LedgerKeyAccount, LedgerKeyConfigSetting, ReadXdr,
-    TransactionEnvelope, WriteXdr,
+    AccountId, LedgerEntry, LedgerEntryData, LedgerEntryExt, LedgerHeader,
+    LedgerHeaderHistoryEntry, LedgerKey, LedgerKeyAccount, ReadXdr, TransactionEnvelope, WriteXdr,
 };
 use soroban_env_host::DEFAULT_XDR_RW_LIMITS;
 use state::{MainnetCopy, Mark, MarkCounts, Overlay, StoredEntry, View};
@@ -56,6 +57,9 @@ pub struct TwinConfig {
     /// Added to the sequence number of every account copied from mainnet;
     /// [`state::SEQUENCE_OFFSET`] unless replaying mainnet transactions.
     pub sequence_offset: i64,
+    /// Read every ledger the network closes after the fork, so entries it
+    /// changes can still be served as they were at the fork.
+    pub follow: bool,
 }
 
 /// Twin's newest ledger. Until Twin closes ledgers of its own, this is the
@@ -131,14 +135,9 @@ impl Twin {
         // The network settings are read first, in one call, and the ledger
         // that call read them at becomes the fork ledger. Every setting is
         // then exact by construction.
-        let setting_keys: Vec<String> = ConfigSettingId::VARIANTS
+        let setting_keys: Vec<String> = network::setting_keys()
             .iter()
-            .map(|id| {
-                LedgerKey::ConfigSetting(LedgerKeyConfigSetting {
-                    config_setting_id: *id,
-                })
-                .to_xdr_base64(DEFAULT_XDR_RW_LIMITS)
-            })
+            .map(|key| key.to_xdr_base64(DEFAULT_XDR_RW_LIMITS))
             .collect::<Result<_, _>>()?;
         let settings = upstream
             .ledger_entries(&setting_keys)
@@ -165,8 +164,12 @@ impl Twin {
             );
         }
 
-        let copy = Arc::new(MainnetCopy::new(upstream.clone(), fork_ledger));
-        copy.insert_raw(settings.entries.as_deref().unwrap_or_default())?;
+        let history = Arc::new(ForkHistory::new(fork_ledger, config.follow));
+        if config.follow {
+            follow::start(&history, &config.upstream_url)?;
+        }
+        let copy = Arc::new(MainnetCopy::new(upstream.clone(), history, config.strict));
+        copy.insert_raw(settings.entries.as_deref().unwrap_or_default(), fork_ledger)?;
         let network_id = Sha256::digest(network.passphrase.as_bytes()).into();
         Ok(Self {
             config,
@@ -362,7 +365,7 @@ impl Twin {
     }
 
     /// The fork ledger, upstream, and how many entries carry each mark.
-    pub fn info(&self) -> Value {
+    pub fn info(&self) -> Result<Value> {
         let local = self
             .overlay
             .read()
@@ -372,10 +375,11 @@ impl Twin {
             .count();
         let MarkCounts {
             exact,
+            recovered,
             unverified,
             absent,
-        } = self.copy.counts();
-        json!({
+        } = self.copy.counts()?;
+        Ok(json!({
             "forkLedger": self.fork.sequence,
             "latestLedger": self.ledger().sequence,
             "upstream": self.upstream.url(),
@@ -394,13 +398,19 @@ impl Twin {
             "snapshots": self.snapshots.lock().unwrap().count(),
             "marks": {
                 "exact": exact,
-                "recovered": 0,
+                "recovered": recovered,
                 "unverified": unverified,
                 "local": local,
             },
             "absentKeys": absent,
             "upstreamCalls": self.upstream.calls(),
-        })
+            "follower": self.copy.history().status(),
+        }))
+    }
+
+    /// The entries Twin has read that the network changed after the fork.
+    pub fn drift(&self) -> Result<Value> {
+        self.copy.drift()
     }
 }
 

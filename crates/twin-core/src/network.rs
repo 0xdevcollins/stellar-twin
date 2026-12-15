@@ -63,19 +63,22 @@ fn take(
         .with_context(|| format!("the network has no {id:?} setting"))
 }
 
+pub fn setting_key(id: ConfigSettingId) -> LedgerKey {
+    LedgerKey::ConfigSetting(LedgerKeyConfigSetting {
+        config_setting_id: id,
+    })
+}
+
+/// The keys of every network setting.
+pub fn setting_keys() -> Vec<LedgerKey> {
+    ConfigSettingId::VARIANTS.map(setting_key).to_vec()
+}
+
 impl Settings {
     /// Reads every setting through `view`, in one batch.
     pub fn load(view: &View) -> Result<Self> {
         let ids = ConfigSettingId::VARIANTS;
-        let keys: Vec<LedgerKey> = ids
-            .iter()
-            .map(|id| {
-                LedgerKey::ConfigSetting(LedgerKeyConfigSetting {
-                    config_setting_id: *id,
-                })
-            })
-            .collect();
-        let found = view.get_many(&keys)?;
+        let found = view.get_many(&setting_keys())?;
         let mut entries = Vec::new();
         for (id, slot) in ids.iter().zip(found) {
             if let Some(stored) = slot {

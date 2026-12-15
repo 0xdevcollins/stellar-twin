@@ -120,6 +120,9 @@ pub fn dispatch(twin: &Twin, method: &str, params: Value) -> Option<Result<Value
                 ))),
             }
         })(),
+        "twin_drift" => twin
+            .drift()
+            .map_err(|e| RpcError::internal(format!("{e:#}"))),
         "twin_accounts" => Ok(Value::Array(
             twin.dev_accounts()
                 .iter()

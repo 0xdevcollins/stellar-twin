@@ -50,7 +50,7 @@ pub fn check(
         lookup
             .iter()
             .position(|l| l == k)
-            .and_then(|i| found[i].as_ref())
+            .and_then(|i| found[i].entry.as_ref())
             .map(|e| e.entry.clone())
     };
 

@@ -51,7 +51,7 @@ async fn index(State(app): State<App>) -> Json<Value> {
     Json(json!({
         "twin": env!("CARGO_PKG_VERSION"),
         "about": "A writable copy of a Stellar network. POST JSON-RPC here.",
-        "info": app.twin.info(),
+        "info": app.twin.info().unwrap_or_default(),
     }))
 }
 
@@ -209,7 +209,13 @@ async fn dispatch(app: &App, host: &str, method: &str, params: Value) -> Result<
             blocking(move || send_transaction(&twin, params)).await
         }
         "getFeeStats" => blocking(move || fee_stats::get_fee_stats(&twin)).await,
-        "twin_info" => blocking(move || Ok(twin.info())).await,
+        "twin_info" => {
+            blocking(move || {
+                twin.info()
+                    .map_err(|e| RpcError::internal(format!("{e:#}")))
+            })
+            .await
+        }
         m if m.starts_with("twin_") => {
             let method = m.to_string();
             blocking(move || {

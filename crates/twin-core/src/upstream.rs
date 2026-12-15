@@ -1,8 +1,9 @@
 //! A small, blocking client for the upstream Stellar RPC that Twin forks from.
 //!
 //! Twin only asks upstream for what it cannot answer itself: the network it
-//! forks, the fork ledger's header, ledger entries it has not seen yet, and
-//! history from before the fork.
+//! forks, the fork ledger's header, ledger entries it has not seen yet,
+//! history from before the fork, and the ledgers that close after it
+//! (crate::follow).
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::de::DeserializeOwned;
@@ -39,6 +40,14 @@ pub struct LedgerRecord {
     pub header_xdr: String,
     /// LedgerCloseMeta, base64.
     pub metadata_xdr: String,
+}
+
+/// The ledgers upstream can serve.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Health {
+    pub latest_ledger: u32,
+    pub oldest_ledger: u32,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -144,13 +153,22 @@ impl Upstream {
         self.call("getNetwork", json!({}))
     }
 
-    /// One closed ledger, with its header and meta.
-    pub fn ledger(&self, sequence: u32) -> Result<LedgerRecord> {
+    pub fn health(&self) -> Result<Health> {
+        self.call("getHealth", json!({}))
+    }
+
+    /// Up to `limit` closed ledgers from `start` on, with their meta.
+    pub fn ledgers(&self, start: u32, limit: u32) -> Result<Vec<LedgerRecord>> {
         let page: LedgersPage = self.call(
             "getLedgers",
-            json!({"startLedger": sequence, "pagination": {"limit": 1}}),
+            json!({"startLedger": start, "pagination": {"limit": limit}}),
         )?;
-        page.ledgers
+        Ok(page.ledgers)
+    }
+
+    /// One closed ledger, with its header and meta.
+    pub fn ledger(&self, sequence: u32) -> Result<LedgerRecord> {
+        self.ledgers(sequence, 1)?
             .into_iter()
             .find(|l| l.sequence == sequence)
             .ok_or_else(|| anyhow!("upstream has no record of ledger {sequence}"))
