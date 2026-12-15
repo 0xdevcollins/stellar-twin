@@ -120,6 +120,13 @@ pub fn dispatch(twin: &Twin, method: &str, params: Value) -> Option<Result<Value
                 ))),
             }
         })(),
+        "twin_bundle" => twin
+            .bundle()
+            .map_err(failed)
+            .and_then(|b| serde_json::to_value(b).map_err(|e| RpcError::internal(e.to_string()))),
+        "twin_drift" => twin
+            .drift()
+            .map_err(|e| RpcError::internal(format!("{e:#}"))),
         "twin_accounts" => Ok(Value::Array(
             twin.dev_accounts()
                 .iter()

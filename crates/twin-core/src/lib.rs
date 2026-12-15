@@ -4,11 +4,16 @@
 //! The JSON-RPC server lives in `stellar-twin-rpc`.
 
 pub mod apply;
+pub mod bundle;
 pub mod chain;
 pub mod cheats;
+pub mod conformance;
 pub mod events;
+pub mod follow;
+pub mod friendbot;
 pub mod impersonate;
 pub mod network;
+pub mod receipt;
 pub mod simulate;
 pub mod state;
 pub mod trace;
@@ -16,21 +21,21 @@ pub mod upstream;
 
 use anyhow::{anyhow, bail, Context, Result};
 use chain::Chain;
+use follow::ForkHistory;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use soroban_env_host::xdr::{
-    AccountId, ConfigSettingId, LedgerEntry, LedgerEntryData, LedgerEntryExt, LedgerHeader,
-    LedgerHeaderHistoryEntry, LedgerKey, LedgerKeyAccount, LedgerKeyConfigSetting, ReadXdr,
-    TransactionEnvelope, WriteXdr,
+    AccountId, LedgerHeader, LedgerHeaderHistoryEntry, LedgerKey, ReadXdr, TransactionEnvelope,
+    WriteXdr,
 };
 use soroban_env_host::DEFAULT_XDR_RW_LIMITS;
-use state::{MainnetCopy, Mark, MarkCounts, Overlay, StoredEntry, View};
+use state::{MainnetCopy, MarkCounts, Overlay, StoredEntry, View};
 use std::collections::BTreeSet;
-use std::str::FromStr;
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 use upstream::Upstream;
 
 /// The XDR types Twin uses, re-exported so other crates use the same version.
+pub use friendbot::FriendbotOutcome;
 pub use soroban_env_host::xdr;
 pub use soroban_env_host::DEFAULT_XDR_RW_LIMITS as XDR_LIMITS;
 pub use state::describe_key;
@@ -39,9 +44,6 @@ pub use state::describe_key;
 pub fn host_protocol() -> u32 {
     soroban_env_host::meta::INTERFACE_VERSION.protocol
 }
-
-/// What friendbot gives a new account: 10,000 XLM, as on testnet.
-pub const FRIENDBOT_STARTING_BALANCE: i64 = 10_000 * 10_000_000;
 
 #[derive(Debug, Clone)]
 pub struct TwinConfig {
@@ -56,6 +58,9 @@ pub struct TwinConfig {
     /// Added to the sequence number of every account copied from mainnet;
     /// [`state::SEQUENCE_OFFSET`] unless replaying mainnet transactions.
     pub sequence_offset: i64,
+    /// Read every ledger the network closes after the fork, so entries it
+    /// changes can still be served as they were at the fork.
+    pub follow: bool,
 }
 
 /// Twin's newest ledger. Until Twin closes ledgers of its own, this is the
@@ -65,6 +70,9 @@ pub struct LedgerState {
     pub sequence: u32,
     pub hash: String,
     pub close_time: u64,
+    /// Seconds Twin's clock is ahead of the real one, after twin_warp or
+    /// twin_mine moved it.
+    pub ahead: u64,
     pub protocol_version: u32,
     pub base_reserve: u32,
     /// LedgerHeader, base64.
@@ -80,11 +88,22 @@ impl LedgerState {
             sequence: ledger.sequence,
             hash: hex::encode(ledger.hash),
             close_time: ledger.close_time,
+            ahead: ledger.close_time.saturating_sub(real_time()?),
             protocol_version: ledger.header.ledger_version,
             base_reserve: ledger.header.base_reserve,
             header_xdr: ledger.header.to_xdr_base64(DEFAULT_XDR_RW_LIMITS)?,
             metadata_xdr: ledger.close_meta.clone(),
         })
+    }
+
+    /// The time on Twin's clock now, never before this ledger's.
+    ///
+    /// stellar-core closes a ledger every few seconds, each later than the
+    /// last. Twin closes one per transaction, as fast as they come, so
+    /// ledgers within a second share its time: moving the clock on for each
+    /// would soon expire transactions made with the usual 30 second limit.
+    pub fn now(&self) -> Result<u64> {
+        Ok((real_time()? + self.ahead).max(self.close_time))
     }
 }
 
@@ -99,6 +118,8 @@ pub struct Twin {
     ledger: RwLock<LedgerState>,
     /// Ledgers and transactions Twin closed after the fork.
     chain: RwLock<Chain>,
+    /// Everything that changed the state since the fork, for twin_bundle.
+    journal: RwLock<bundle::Journal>,
     /// Contracts compiled so far, as stellar-core keeps them.
     modules: apply::modules::Modules,
     /// Held by whatever changes state (applying a transaction, friendbot,
@@ -110,6 +131,8 @@ pub struct Twin {
     impersonating: RwLock<BTreeSet<AccountId>>,
     /// The key Twin signs with for impersonated accounts: random per run.
     impersonation_key: ed25519_dalek::SigningKey,
+    /// The key of friendbot's account: random per run.
+    friendbot_key: Mutex<ed25519_dalek::SigningKey>,
     /// The dev accounts this Twin was started with.
     dev_accounts: RwLock<Vec<AccountId>>,
 }
@@ -131,14 +154,9 @@ impl Twin {
         // The network settings are read first, in one call, and the ledger
         // that call read them at becomes the fork ledger. Every setting is
         // then exact by construction.
-        let setting_keys: Vec<String> = ConfigSettingId::VARIANTS
+        let setting_keys: Vec<String> = network::setting_keys()
             .iter()
-            .map(|id| {
-                LedgerKey::ConfigSetting(LedgerKeyConfigSetting {
-                    config_setting_id: *id,
-                })
-                .to_xdr_base64(DEFAULT_XDR_RW_LIMITS)
-            })
+            .map(|key| key.to_xdr_base64(DEFAULT_XDR_RW_LIMITS))
             .collect::<Result<_, _>>()?;
         let settings = upstream
             .ledger_entries(&setting_keys)
@@ -153,6 +171,7 @@ impl Twin {
             sequence: fork_ledger,
             hash: record.hash,
             close_time: header.header.scp_value.close_time.0,
+            ahead: 0,
             protocol_version: header.header.ledger_version,
             base_reserve: header.header.base_reserve,
             header_xdr: header.header.to_xdr_base64(DEFAULT_XDR_RW_LIMITS)?,
@@ -165,8 +184,12 @@ impl Twin {
             );
         }
 
-        let copy = Arc::new(MainnetCopy::new(upstream.clone(), fork_ledger));
-        copy.insert_raw(settings.entries.as_deref().unwrap_or_default())?;
+        let history = Arc::new(ForkHistory::new(fork_ledger, config.follow));
+        if config.follow {
+            follow::start(&history, &config.upstream_url)?;
+        }
+        let copy = Arc::new(MainnetCopy::new(upstream.clone(), history, config.strict));
+        copy.insert_raw(settings.entries.as_deref().unwrap_or_default(), fork_ledger)?;
         let network_id = Sha256::digest(network.passphrase.as_bytes()).into();
         Ok(Self {
             config,
@@ -178,11 +201,13 @@ impl Twin {
             copy,
             overlay: RwLock::new(Overlay::new()),
             chain: RwLock::new(Chain::default()),
+            journal: RwLock::new(Default::default()),
             modules: apply::modules::Modules::new()?,
             writer: Mutex::new(()),
             snapshots: Mutex::new(Default::default()),
             impersonating: RwLock::new(BTreeSet::new()),
             impersonation_key: random_key()?,
+            friendbot_key: Mutex::new(random_key()?),
             dev_accounts: RwLock::new(Vec::new()),
         })
     }
@@ -239,45 +264,6 @@ impl Twin {
         self.view().get_many(keys)
     }
 
-    /// Creates an account holding [`FRIENDBOT_STARTING_BALANCE`], as testnet's
-    /// friendbot does. Twin writes the account entry directly; no transaction
-    /// is applied.
-    pub fn friendbot(&self, address: &str) -> Result<FriendbotOutcome> {
-        let account_id = AccountId::from_str(address)
-            .map_err(|_| anyhow!("{address:?} is not a Stellar account address (G...)"))?;
-        let key = LedgerKey::Account(LedgerKeyAccount {
-            account_id: account_id.clone(),
-        });
-        // Hold the writer lock across the check and the write, so two calls
-        // for one address cannot both create it, and a transaction being
-        // applied cannot overwrite the new account.
-        let _writer = self.writer.lock().unwrap();
-        let mut overlay = self.overlay.write().unwrap();
-        let existing = View::new(overlay.clone(), self.copy.clone(), false).get(&key)?;
-        if existing.is_some() {
-            return Ok(FriendbotOutcome::AlreadyFunded);
-        }
-        let ledger = self.ledger();
-        let entry = LedgerEntry {
-            last_modified_ledger_seq: ledger.sequence,
-            data: LedgerEntryData::Account(cheats::new_account(
-                account_id,
-                FRIENDBOT_STARTING_BALANCE,
-                ledger.sequence,
-            )),
-            ext: LedgerEntryExt::V0,
-        };
-        overlay.insert(
-            key,
-            Some(StoredEntry {
-                entry: Arc::new(entry),
-                live_until: None,
-                mark: Mark::Local,
-            }),
-        );
-        Ok(FriendbotOutcome::Funded)
-    }
-
     /// Checks a transaction and, if it passes, applies it in a new ledger,
     /// as stellar-core would. Twin never forwards a transaction anywhere.
     pub fn send_transaction(&self, envelope: TransactionEnvelope) -> Result<SendOutcome> {
@@ -293,10 +279,7 @@ impl Twin {
         let parent_hash: [u8; 32] = hex::decode(&latest.hash)?
             .try_into()
             .map_err(|_| anyhow!("internal error: bad ledger hash"))?;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_secs();
-        let close_time = now.max(latest.close_time + 1);
+        let close_time = latest.now()?;
         let view = self.view();
         let settings = network::Settings::load(&view)?;
         let impersonating = self.impersonating();
@@ -322,6 +305,14 @@ impl Twin {
             }
             Err(e) => return Err(view.take_failure().unwrap_or(e)),
         };
+        if let Some(why) = apply::realkeys::replayable(
+            &frame,
+            &impersonating,
+            &self.copy,
+            self.config.sequence_offset,
+        )? {
+            return Ok(SendOutcome::Refused(why));
+        }
         if !self.config.allow_real_keys {
             if let Some(why) = apply::realkeys::check(&frame, &checked.signer_keys, &self.copy)? {
                 return Ok(SendOutcome::Refused(why));
@@ -340,6 +331,7 @@ impl Twin {
                 network_id: self.network_id,
                 modules: &self.modules,
                 impersonation: impersonation.as_ref(),
+                placement: None,
             },
         )
         .map_err(|e| view.take_failure().unwrap_or(e))?;
@@ -358,11 +350,24 @@ impl Twin {
             .unwrap()
             .push(closed.ledger, vec![closed.record]);
         *self.ledger.write().unwrap() = state;
+        self.log(bundle::Event::Transaction {
+            hash,
+            prng_seed: closed.prng_seed,
+            impersonated: bundle::signers(&frame)
+                .intersection(&impersonating)
+                .cloned()
+                .collect(),
+        });
         Ok(SendOutcome::Pending { hash, latest })
     }
 
+    /// Adds to the journal. The caller holds the writer lock.
+    fn log(&self, event: bundle::Event) {
+        self.journal.write().unwrap().push_back(Arc::new(event));
+    }
+
     /// The fork ledger, upstream, and how many entries carry each mark.
-    pub fn info(&self) -> Value {
+    pub fn info(&self) -> Result<Value> {
         let local = self
             .overlay
             .read()
@@ -372,10 +377,11 @@ impl Twin {
             .count();
         let MarkCounts {
             exact,
+            recovered,
             unverified,
             absent,
-        } = self.copy.counts();
-        json!({
+        } = self.copy.counts()?;
+        Ok(json!({
             "forkLedger": self.fork.sequence,
             "latestLedger": self.ledger().sequence,
             "upstream": self.upstream.url(),
@@ -394,13 +400,19 @@ impl Twin {
             "snapshots": self.snapshots.lock().unwrap().count(),
             "marks": {
                 "exact": exact,
-                "recovered": 0,
+                "recovered": recovered,
                 "unverified": unverified,
                 "local": local,
             },
             "absentKeys": absent,
             "upstreamCalls": self.upstream.calls(),
-        })
+            "follower": self.copy.history().status(),
+        }))
+    }
+
+    /// The entries Twin has read that the network changed after the fork.
+    pub fn drift(&self) -> Result<Value> {
+        self.copy.drift()
     }
 }
 
@@ -420,12 +432,6 @@ pub enum SendOutcome {
     Refused(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FriendbotOutcome {
-    Funded,
-    AlreadyFunded,
-}
-
 /// Upstream may not serve a ledger the moment it closes, so ask a few times.
 fn fetch_ledger(upstream: &Upstream, sequence: u32) -> Result<upstream::LedgerRecord> {
     let mut last = None;
@@ -441,6 +447,13 @@ fn fetch_ledger(upstream: &Upstream, sequence: u32) -> Result<upstream::LedgerRe
     Err(last
         .unwrap()
         .context(format!("reading fork ledger {sequence}")))
+}
+
+/// The computer's clock, in Unix seconds.
+fn real_time() -> Result<u64> {
+    Ok(std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs())
 }
 
 /// A random ed25519 key from the operating system's generator.

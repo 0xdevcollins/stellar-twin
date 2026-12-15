@@ -9,17 +9,19 @@
 //! Every read, from the host or from an RPC call, goes overlay first, then
 //! the mainnet copy, then upstream.
 
+use crate::follow::ForkHistory;
 use crate::upstream::{RawEntry, Upstream, MAX_KEYS_PER_CALL};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Serialize;
+use serde_json::{json, Value};
 use soroban_env_host::storage::{EntryWithLiveUntil, SnapshotSource};
 use soroban_env_host::xdr::{
     LedgerEntry, LedgerEntryData, LedgerEntryExt, LedgerKey, ReadXdr, ScErrorCode, ScErrorType,
-    WriteXdr,
+    ScVal, WriteXdr,
 };
 use soroban_env_host::{HostError, DEFAULT_XDR_RW_LIMITS};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 use std::sync::{Arc, RwLock};
 
@@ -27,17 +29,20 @@ use std::sync::{Arc, RwLock};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Mark {
-    /// Last modified at or before the fork ledger, so it is exactly the value
-    /// mainnet had at the fork.
+    /// Not changed on mainnet between the fork ledger and the ledger Twin
+    /// read it at, so it is exactly the value mainnet had at the fork.
     Exact,
-    /// Changed on mainnet after the fork ledger. Twin cannot yet prove what it
-    /// was at the fork, so it serves mainnet's newer value.
+    /// Changed on mainnet after the fork ledger. Twin serves the value it had
+    /// at the fork, taken from the meta of the first ledger that changed it.
+    Recovered,
+    /// Twin cannot prove what it was at the fork, so it serves the value it
+    /// read, which may be newer.
     Unverified,
     /// Written by Twin itself, so not a mainnet value at all.
     Local,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct StoredEntry {
     pub entry: Arc<LedgerEntry>,
     pub live_until: Option<u32>,
@@ -50,125 +55,324 @@ pub type Overlay = imbl::OrdMap<LedgerKey, Option<StoredEntry>>;
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct MarkCounts {
     pub exact: u64,
+    pub recovered: u64,
     pub unverified: u64,
-    /// Keys upstream had no entry for when Twin asked.
+    /// Keys with no entry at the fork, whatever their mark.
     pub absent: u64,
+}
+
+/// An answer from the copy. An absence has a mark of its own: a key with no
+/// entry upstream may have had one at the fork.
+#[derive(Clone, Debug)]
+pub struct Served {
+    pub entry: Option<StoredEntry>,
+    pub mark: Mark,
+}
+
+struct Slot {
+    served: Served,
+    /// The upstream ledger it was read at.
+    read_at: u32,
+    /// Nothing Twin learns later will change its mark.
+    settled: bool,
 }
 
 /// Entries copied from upstream, each fetched on first read.
 pub struct MainnetCopy {
-    upstream: Arc<Upstream>,
-    fork_ledger: u32,
-    entries: RwLock<HashMap<LedgerKey, Option<StoredEntry>>>,
+    /// None for a copy that holds recorded state only.
+    upstream: Option<Arc<Upstream>>,
+    history: Arc<ForkHistory>,
+    /// No reader is ever given an unverified entry, so one that turns out to
+    /// be newer than the fork can be replaced by its fork value.
+    strict: bool,
+    entries: RwLock<HashMap<LedgerKey, Slot>>,
 }
 
 impl MainnetCopy {
-    pub fn new(upstream: Arc<Upstream>, fork_ledger: u32) -> Self {
+    pub fn new(upstream: Arc<Upstream>, history: Arc<ForkHistory>, strict: bool) -> Self {
         Self {
-            upstream,
-            fork_ledger,
+            upstream: Some(upstream),
+            history,
+            strict,
             entries: RwLock::new(HashMap::new()),
         }
     }
 
-    pub fn fork_ledger(&self) -> u32 {
-        self.fork_ledger
+    /// A copy that holds `entries` and nothing else. Reading any other key
+    /// is an error, so a replay cannot use state that was not recorded.
+    pub fn recorded(
+        fork_ledger: u32,
+        entries: impl IntoIterator<Item = (LedgerKey, Option<StoredEntry>)>,
+    ) -> Self {
+        let slot = |entry: Option<StoredEntry>| Slot {
+            served: Served {
+                entry,
+                mark: Mark::Exact,
+            },
+            read_at: fork_ledger,
+            settled: true,
+        };
+        Self {
+            upstream: None,
+            history: Arc::new(ForkHistory::new(fork_ledger, false)),
+            strict: false,
+            entries: RwLock::new(entries.into_iter().map(|(k, e)| (k, slot(e))).collect()),
+        }
     }
 
-    pub fn counts(&self) -> MarkCounts {
-        let entries = self.entries.read().unwrap();
+    pub fn fork_ledger(&self) -> u32 {
+        self.history.fork_ledger()
+    }
+
+    pub fn history(&self) -> &ForkHistory {
+        &self.history
+    }
+
+    pub fn counts(&self) -> Result<MarkCounts> {
+        self.settle_all()?;
         let mut counts = MarkCounts::default();
-        for slot in entries.values() {
-            match slot.as_ref().map(|e| e.mark) {
-                Some(Mark::Exact) => counts.exact += 1,
-                Some(Mark::Unverified) => counts.unverified += 1,
-                Some(Mark::Local) => {}
-                None => counts.absent += 1,
+        for slot in self.entries.read().unwrap().values() {
+            if slot.served.entry.is_none() {
+                counts.absent += 1;
+            }
+            match (slot.served.mark, &slot.served.entry) {
+                (Mark::Exact, Some(_)) => counts.exact += 1,
+                (Mark::Recovered, _) => counts.recovered += 1,
+                (Mark::Unverified, _) => counts.unverified += 1,
+                (Mark::Exact, None) | (Mark::Local, _) => {}
             }
         }
-        counts
+        Ok(counts)
     }
 
-    /// Inserts entries read from upstream outside [`MainnetCopy::get_many`],
-    /// such as the network settings read when the fork starts.
-    pub fn insert_raw(&self, raw: &[RawEntry]) -> Result<()> {
-        let mut entries = self.entries.write().unwrap();
+    /// The entries Twin has read that mainnet changed after the fork, those
+    /// with only a new time to live apart, and how many changed in all.
+    pub fn drift(&self) -> Result<Value> {
+        self.settle_all()?;
+        let entries = self.entries.read().unwrap();
+        let mut changed = Vec::new();
+        let mut ttl_only = Vec::new();
+        for (key, slot) in entries.iter() {
+            let Some(drift) = self.history.drift(key)? else {
+                continue;
+            };
+            let list = if drift.ttl_only {
+                &mut ttl_only
+            } else {
+                &mut changed
+            };
+            list.push((
+                std::cmp::Reverse(drift.last),
+                key,
+                json!({
+                    "key": key.to_xdr_base64(DEFAULT_XDR_RW_LIMITS)?,
+                    "entry": describe_key(key),
+                    "mark": slot.served.mark,
+                    "firstChange": drift.first,
+                    "lastChange": drift.last,
+                }),
+            ));
+        }
+        let newest_first = |mut list: Vec<(_, &LedgerKey, Value)>| {
+            list.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+            list.into_iter().map(|(_, _, v)| v).collect::<Vec<_>>()
+        };
+        let (entries_changed, ttls_changed) = self.history.totals();
+        Ok(json!({
+            "forkLedger": self.fork_ledger(),
+            "throughLedger": self.history.through(),
+            "changed": newest_first(changed),
+            "ttlOnly": newest_first(ttl_only),
+            "network": {
+                "entriesChanged": entries_changed,
+                "ttlOnlyChanged": ttls_changed,
+            },
+        }))
+    }
+
+    /// Every entry read so far, sorted by key.
+    pub fn entries(&self) -> Result<Vec<(LedgerKey, Served)>> {
+        self.settle_all()?;
+        let entries = self.entries.read().unwrap();
+        let mut all: Vec<_> = entries
+            .iter()
+            .map(|(k, s)| (k.clone(), s.served.clone()))
+            .collect();
+        all.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(all)
+    }
+
+    /// Inserts entries read from upstream at ledger `read_at` outside
+    /// [`MainnetCopy::get_many`], such as the network settings read when the
+    /// fork starts.
+    pub fn insert_raw(&self, raw: &[RawEntry], read_at: u32) -> Result<()> {
         for e in raw {
-            let (key, stored) = self.decode(e)?;
-            entries.entry(key).or_insert(Some(stored));
+            let (key, read) = decode(e)?;
+            let slot = self.slot(&key, Some(read), read_at)?;
+            self.entries.write().unwrap().entry(key).or_insert(slot);
         }
         Ok(())
     }
 
     /// Looks up every key, fetching the ones not seen yet in as few calls as
     /// upstream allows. Results are in the order of `keys`.
-    pub fn get_many(&self, keys: &[LedgerKey]) -> Result<Vec<Option<StoredEntry>>> {
-        let mut missing: Vec<&LedgerKey> = {
+    pub fn get_many(&self, keys: &[LedgerKey]) -> Result<Vec<Served>> {
+        let (mut missing, mut unsettled): (Vec<&LedgerKey>, Vec<&LedgerKey>) = {
             let entries = self.entries.read().unwrap();
-            keys.iter().filter(|k| !entries.contains_key(*k)).collect()
+            let missing = keys.iter().filter(|k| !entries.contains_key(*k));
+            let unsettled = keys
+                .iter()
+                .filter(|k| entries.get(*k).is_some_and(|s| !s.settled));
+            (missing.collect(), unsettled.collect())
         };
         missing.sort();
         missing.dedup();
+        unsettled.dedup();
+        self.settle(&unsettled)?;
+        let upstream = match (&self.upstream, missing.first()) {
+            (Some(upstream), _) => upstream,
+            (None, Some(key)) => bail!("{} is not in the recorded state", describe_key(key)),
+            (None, None) => return self.served(keys),
+        };
         for chunk in missing.chunks(MAX_KEYS_PER_CALL) {
             let encoded = chunk
                 .iter()
                 .map(|k| k.to_xdr_base64(DEFAULT_XDR_RW_LIMITS))
                 .collect::<Result<Vec<_>, _>>()?;
-            let reply = self.upstream.ledger_entries(&encoded)?;
+            let reply = upstream.ledger_entries(&encoded)?;
             let mut found: HashMap<LedgerKey, StoredEntry> = HashMap::new();
             for raw in reply.entries.iter().flatten() {
-                let (key, stored) = self.decode(raw)?;
-                found.insert(key, stored);
+                let (key, read) = decode(raw)?;
+                found.insert(key, read);
             }
-            let mut entries = self.entries.write().unwrap();
+            let read_at = reply.latest_ledger;
+            let mut waited = false;
             for key in chunk {
+                let read = found.remove(*key);
+                let mut slot = self.slot(key, read.clone(), read_at)?;
+                if !slot.settled && !waited {
+                    // A ledger closed since the follower last looked.
+                    self.history.wait_for(read_at);
+                    waited = true;
+                    slot = self.slot(key, read, read_at)?;
+                }
                 // The first value seen wins: another reader may have fetched
                 // the same key meanwhile, and the copy must not change under
                 // a running simulation.
-                let value = found.remove(*key);
-                entries.entry((*key).clone()).or_insert(value);
+                self.entries
+                    .write()
+                    .unwrap()
+                    .entry((*key).clone())
+                    .or_insert(slot);
             }
         }
+        self.served(keys)
+    }
+
+    /// Keys already in the copy.
+    fn served(&self, keys: &[LedgerKey]) -> Result<Vec<Served>> {
         let entries = self.entries.read().unwrap();
         keys.iter()
             .map(|k| {
                 entries
                     .get(k)
-                    .cloned()
+                    .map(|s| s.served.clone())
                     .ok_or_else(|| anyhow!("internal error: key missing after fetch"))
             })
             .collect()
     }
 
-    fn decode(&self, raw: &RawEntry) -> Result<(LedgerKey, StoredEntry)> {
-        let key = LedgerKey::from_xdr_base64(&raw.key, DEFAULT_XDR_RW_LIMITS)
-            .context("upstream returned a key that does not decode")?;
-        let data = LedgerEntryData::from_xdr_base64(&raw.xdr, DEFAULT_XDR_RW_LIMITS)
-            .context("upstream returned an entry that does not decode")?;
-        let ext = match &raw.ext_xdr {
-            Some(x) => LedgerEntryExt::from_xdr_base64(x, DEFAULT_XDR_RW_LIMITS)
-                .context("upstream returned an entry extension that does not decode")?,
-            None => LedgerEntryExt::V0,
-        };
-        let mark = if raw.last_modified_ledger_seq <= self.fork_ledger {
-            Mark::Exact
-        } else {
-            Mark::Unverified
-        };
-        let entry = LedgerEntry {
-            last_modified_ledger_seq: raw.last_modified_ledger_seq,
-            data,
-            ext,
-        };
-        Ok((
-            key,
-            StoredEntry {
-                entry: Arc::new(entry),
-                live_until: raw.live_until_ledger_seq,
-                mark,
+    /// What to serve for `key`, given what upstream returned at `read_at`.
+    fn slot(&self, key: &LedgerKey, read: Option<StoredEntry>, read_at: u32) -> Result<Slot> {
+        Ok(match self.history.at_fork(key, read.as_ref(), read_at)? {
+            Some(proven) => Slot {
+                served: Served {
+                    entry: proven.entry,
+                    mark: proven.mark,
+                },
+                read_at,
+                settled: true,
             },
-        ))
+            None => Slot {
+                served: Served {
+                    entry: read,
+                    mark: Mark::Unverified,
+                },
+                read_at,
+                // If the follower has read past `read_at` and still cannot
+                // prove the value, it never will.
+                settled: self.history.through() >= read_at,
+            },
+        })
     }
+
+    /// Tries again to prove entries that were read before the follower had
+    /// caught up. A value already served does not change; if it turns out to
+    /// be newer than the fork, it stays unverified.
+    fn settle(&self, keys: &[&LedgerKey]) -> Result<()> {
+        for key in keys {
+            let (read, read_at) = {
+                let entries = self.entries.read().unwrap();
+                let Some(slot) = entries.get(*key).filter(|s| !s.settled) else {
+                    continue;
+                };
+                (slot.served.entry.clone(), slot.read_at)
+            };
+            let mut slot = self.slot(key, read.clone(), read_at)?;
+            if !slot.settled {
+                continue;
+            }
+            let same = match (&slot.served.entry, &read) {
+                (Some(a), Some(b)) => a.entry == b.entry && a.live_until == b.live_until,
+                (None, None) => true,
+                _ => false,
+            };
+            if !same && !self.strict {
+                slot.served = Served {
+                    entry: read,
+                    mark: Mark::Unverified,
+                };
+            }
+            self.entries.write().unwrap().insert((*key).clone(), slot);
+        }
+        Ok(())
+    }
+
+    fn settle_all(&self) -> Result<()> {
+        let unsettled: Vec<LedgerKey> = {
+            let entries = self.entries.read().unwrap();
+            let unsettled = entries.iter().filter(|(_, s)| !s.settled);
+            unsettled.map(|(k, _)| k.clone()).collect()
+        };
+        self.settle(&unsettled.iter().collect::<Vec<_>>())
+    }
+}
+
+/// Decodes an entry as upstream returned it. Its mark is for
+/// [`MainnetCopy::slot`] to decide.
+pub(crate) fn decode(raw: &RawEntry) -> Result<(LedgerKey, StoredEntry)> {
+    let key = LedgerKey::from_xdr_base64(&raw.key, DEFAULT_XDR_RW_LIMITS)
+        .context("upstream returned a key that does not decode")?;
+    let data = LedgerEntryData::from_xdr_base64(&raw.xdr, DEFAULT_XDR_RW_LIMITS)
+        .context("upstream returned an entry that does not decode")?;
+    let ext = match &raw.ext_xdr {
+        Some(x) => LedgerEntryExt::from_xdr_base64(x, DEFAULT_XDR_RW_LIMITS)
+            .context("upstream returned an entry extension that does not decode")?,
+        None => LedgerEntryExt::V0,
+    };
+    let entry = LedgerEntry {
+        last_modified_ledger_seq: raw.last_modified_ledger_seq,
+        data,
+        ext,
+    };
+    Ok((
+        key,
+        StoredEntry {
+            entry: Arc::new(entry),
+            live_until: raw.live_until_ledger_seq,
+            mark: Mark::Unverified,
+        },
+    ))
 }
 
 /// Added to the sequence number of every account copied from mainnet, so a
@@ -189,6 +393,8 @@ pub struct View {
     /// The first read that failed. The host only sees an internal error, so
     /// the cause is kept here to report.
     failure: RefCell<Option<anyhow::Error>>,
+    /// The keys read so far, if they are being recorded.
+    reads: RefCell<Option<BTreeSet<LedgerKey>>>,
 }
 
 impl View {
@@ -199,6 +405,7 @@ impl View {
             strict,
             sequence_offset: 0,
             failure: RefCell::new(None),
+            reads: RefCell::new(None),
         }
     }
 
@@ -217,6 +424,15 @@ impl View {
         &self.copy
     }
 
+    /// From now on, keeps every key read for [`View::take_reads`].
+    pub fn record_reads(&self) {
+        *self.reads.borrow_mut() = Some(BTreeSet::new());
+    }
+
+    pub fn take_reads(&self) -> BTreeSet<LedgerKey> {
+        self.reads.borrow_mut().take().unwrap_or_default()
+    }
+
     pub fn take_failure(&self) -> Option<anyhow::Error> {
         self.failure.borrow_mut().take()
     }
@@ -224,6 +440,9 @@ impl View {
     /// Looks up every key through the layers. Results are in the order of
     /// `keys`.
     pub fn get_many(&self, keys: &[LedgerKey]) -> Result<Vec<Option<StoredEntry>>> {
+        if let Some(reads) = self.reads.borrow_mut().as_mut() {
+            reads.extend(keys.iter().cloned());
+        }
         let mut results: Vec<Option<Option<StoredEntry>>> =
             keys.iter().map(|k| self.overlay.get(k).cloned()).collect();
         let misses: Vec<LedgerKey> = keys
@@ -233,29 +452,25 @@ impl View {
             .map(|(k, _)| k.clone())
             .collect();
         if !misses.is_empty() {
-            let mut fetched = self.copy.get_many(&misses)?.into_iter();
+            let fetched = self.copy.get_many(&misses)?;
+            if self.strict {
+                if let Some(i) = fetched.iter().position(|s| s.mark == Mark::Unverified) {
+                    bail!(
+                        "Twin cannot prove what {} held at the fork ledger {} (mainnet has \
+                         changed it since, or it is temporary and may have expired since, or Twin \
+                         has not read the ledgers in between yet), and --strict refuses it",
+                        describe_key(&misses[i]),
+                        self.copy.fork_ledger()
+                    );
+                }
+            }
+            let mut fetched = fetched.into_iter();
             for slot in results.iter_mut().filter(|r| r.is_none()) {
-                let entry = fetched.next().flatten();
+                let entry = fetched.next().and_then(|s| s.entry);
                 *slot = Some(entry.map(|e| offset_sequence(e, self.sequence_offset)));
             }
         }
-        let results: Vec<Option<StoredEntry>> = results.into_iter().map(Option::flatten).collect();
-        if self.strict {
-            for (key, entry) in keys.iter().zip(&results) {
-                if let Some(e) = entry {
-                    if e.mark == Mark::Unverified {
-                        bail!(
-                            "{} changed on mainnet in ledger {}, after the fork ledger {}; \
-                             Twin cannot yet prove its value at the fork, and --strict refuses it",
-                            describe_key(key),
-                            e.entry.last_modified_ledger_seq,
-                            self.copy.fork_ledger()
-                        );
-                    }
-                }
-            }
-        }
-        Ok(results)
+        Ok(results.into_iter().map(Option::flatten).collect())
     }
 
     pub fn get(&self, key: &LedgerKey) -> Result<Option<StoredEntry>> {
@@ -304,7 +519,14 @@ pub fn describe_key(key: &LedgerKey) -> String {
     match key {
         LedgerKey::Account(k) => format!("account {}", k.account_id),
         LedgerKey::Trustline(k) => format!("trustline of {}", k.account_id),
-        LedgerKey::ContractData(k) => format!("contract data of {}", k.contract),
+        LedgerKey::ContractData(k) => match &k.key {
+            ScVal::LedgerKeyContractInstance => format!("contract instance of {}", k.contract),
+            key => format!(
+                "contract data {} of {}",
+                crate::trace::short(key, &|_| None),
+                k.contract
+            ),
+        },
         LedgerKey::ContractCode(k) => format!("contract code {}", hex::encode(k.hash.0)),
         LedgerKey::ConfigSetting(k) => format!("network setting {}", k.config_setting_id.name()),
         LedgerKey::Ttl(k) => format!("TTL {}", hex::encode(k.key_hash.0)),
@@ -358,8 +580,9 @@ mod tests {
     /// inserted first.
     fn copy_with(entries: &[RawEntry]) -> Arc<MainnetCopy> {
         let upstream = Arc::new(Upstream::new("http://127.0.0.1:9").unwrap());
-        let copy = Arc::new(MainnetCopy::new(upstream, FORK));
-        copy.insert_raw(entries).unwrap();
+        let history = Arc::new(ForkHistory::new(FORK, false));
+        let copy = Arc::new(MainnetCopy::new(upstream, history, false));
+        copy.insert_raw(entries, FORK).unwrap();
         copy
     }
 
@@ -374,7 +597,7 @@ mod tests {
             view.get(&after_fork).unwrap().unwrap().mark,
             Mark::Unverified
         );
-        let counts = copy.counts();
+        let counts = copy.counts().unwrap();
         assert_eq!((counts.exact, counts.unverified), (1, 1));
     }
 

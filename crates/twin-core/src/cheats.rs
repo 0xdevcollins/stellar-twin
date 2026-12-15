@@ -6,12 +6,14 @@
 //! close no ledger and record no meta, except twin_mine and twin_warp, which
 //! close empty ledgers.
 
+use crate::bundle::{Event, Journal};
 use crate::chain::{self, sha256, Chain, ClosedLedger};
 use crate::impersonate::Impersonation;
 use crate::network::Settings;
 use crate::state::{describe_key, Mark, Overlay, StoredEntry, View};
 use crate::{simulate, LedgerState, Twin, XDR_LIMITS};
 use anyhow::{anyhow, bail, Context, Result};
+use imbl::ordmap::DiffItem;
 use serde_json::{json, Value};
 use soroban_env_host::xdr::{
     AccountEntry, AccountEntryExt, AccountId, AlphaNum12, AlphaNum4, Asset, AssetCode12,
@@ -19,9 +21,9 @@ use soroban_env_host::xdr::{
     ContractIdPreimage, ExtensionPoint, Hash, HashIdPreimage, HashIdPreimageContractId,
     HostFunction, Int128Parts, InvokeContractArgs, LedgerEntry, LedgerEntryData, LedgerEntryExt,
     LedgerHeader, LedgerKey, LedgerKeyAccount, LedgerKeyContractCode, LedgerKeyContractData,
-    LedgerKeyTrustLine, PublicKey, ReadXdr, ScAddress, ScMap, ScMapEntry, ScSymbol, ScVal, ScVec,
-    SequenceNumber, String32, Thresholds, TrustLineAsset, TrustLineEntry, TrustLineEntryExt,
-    Uint256, WriteXdr,
+    LedgerKeyTrustLine, PublicKey, ReadXdr, ScAddress, ScContractInstance, ScMap, ScMapEntry,
+    ScSymbol, ScVal, ScVec, SequenceNumber, String32, Thresholds, TrustLineAsset, TrustLineEntry,
+    TrustLineEntryExt, Uint256, WriteXdr,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
@@ -48,6 +50,7 @@ pub(crate) struct Saved {
     overlay: Overlay,
     ledger: LedgerState,
     chain: Chain,
+    journal: Journal,
 }
 
 #[derive(Default)]
@@ -73,7 +76,7 @@ pub struct WarpTo {
 }
 
 /// Direct writes, made under the writer lock and committed together.
-struct Edit<'t> {
+pub(crate) struct Edit<'t> {
     twin: &'t Twin,
     _writer: MutexGuard<'t, ()>,
     overlay: Overlay,
@@ -82,7 +85,7 @@ struct Edit<'t> {
 }
 
 impl<'t> Edit<'t> {
-    fn begin(twin: &'t Twin) -> Self {
+    pub(crate) fn begin(twin: &'t Twin) -> Self {
         let writer = twin.writer.lock().unwrap();
         let overlay = twin.overlay.read().unwrap().clone();
         Self {
@@ -99,7 +102,11 @@ impl<'t> Edit<'t> {
         self.twin.view_over(self.overlay.clone())
     }
 
-    fn get(&self, key: &LedgerKey) -> Result<Option<StoredEntry>> {
+    pub(crate) fn ledger(&self) -> &LedgerState {
+        &self.ledger
+    }
+
+    pub(crate) fn get(&self, key: &LedgerKey) -> Result<Option<StoredEntry>> {
         self.view().get(key)
     }
 
@@ -136,7 +143,7 @@ impl<'t> Edit<'t> {
     }
 
     /// Writes `data`, stamped with the latest ledger.
-    fn put(
+    pub(crate) fn put(
         &mut self,
         key: LedgerKey,
         data: LedgerEntryData,
@@ -161,8 +168,23 @@ impl<'t> Edit<'t> {
         self.overlay.insert(key, None);
     }
 
-    fn commit(self) {
-        *self.twin.overlay.write().unwrap() = self.overlay;
+    pub(crate) fn commit(self) {
+        let mut overlay = self.twin.overlay.write().unwrap();
+        let written: Vec<_> = overlay
+            .diff(&self.overlay)
+            .filter_map(|change| match change {
+                DiffItem::Add(k, v) | DiffItem::Update { new: (k, v), .. } => {
+                    Some((k.clone(), v.clone()))
+                }
+                // An edit never takes a key out of the overlay.
+                DiffItem::Remove(..) => None,
+            })
+            .collect();
+        *overlay = self.overlay;
+        drop(overlay);
+        if !written.is_empty() {
+            self.twin.log(Event::Write(written));
+        }
     }
 }
 
@@ -684,7 +706,8 @@ impl Twin {
     /// `current` (as an i128, or one i128 field of a map) and sets it to
     /// `target`, keeping the change only if `check` then reads `target`.
     /// With `holder`, only keys that name the holder are tried, and a
-    /// missing entry is tried as a plain i128.
+    /// missing entry is tried as a plain i128. The contract's instance
+    /// storage is one entry holding many values, so each value is tried.
     #[allow(clippy::too_many_arguments)]
     fn overwrite_read(
         &self,
@@ -701,56 +724,52 @@ impl Twin {
             let LedgerKey::ContractData(k) = key else {
                 continue;
             };
-            if k.contract != ScAddress::Contract(contract.clone())
-                || k.key == ScVal::LedgerKeyContractInstance
-                || !tried.insert(key.clone())
-            {
+            if k.contract != ScAddress::Contract(contract.clone()) || !tried.insert(key.clone()) {
                 continue;
             }
-            if let Some(h) = holder {
-                if !mentions(&k.key, h) {
-                    continue;
-                }
-            }
             let existing = edit.get(key)?;
-            let new_val = match &existing {
-                Some(e) => match replace_i128(&contract_data(e)?.val, current, target)? {
-                    Some(v) => v,
-                    None => continue,
-                },
-                None if holder.is_some() && current == 0 => i128_val(target),
+            let value = existing.as_ref().map(contract_data).transpose()?;
+            let candidates = match value.map(|d| d.val) {
+                Some(ScVal::ContractInstance(instance)) => {
+                    replace_in_instance(&instance, holder, current, target)?
+                }
+                _ if holder.is_some_and(|h| !mentions(&k.key, h)) => continue,
+                Some(val) => replace_i128(&val, current, target)?.into_iter().collect(),
+                None if holder.is_some() && current == 0 => vec![i128_val(target)],
                 None => continue,
             };
-            let mut trial = edit.overlay.clone();
             let live_until = edit.live_until(key, None)?;
             let ext = existing
                 .as_ref()
                 .map(|e| e.entry.ext.clone())
                 .unwrap_or(LedgerEntryExt::V0);
-            trial.insert(
-                key.clone(),
-                Some(StoredEntry {
-                    entry: Arc::new(LedgerEntry {
-                        last_modified_ledger_seq: edit.ledger.sequence,
-                        data: LedgerEntryData::ContractData(ContractDataEntry {
-                            ext: ExtensionPoint::V0,
-                            contract: k.contract.clone(),
-                            key: k.key.clone(),
-                            durability: k.durability,
-                            val: new_val,
+            for val in candidates {
+                let mut trial = edit.overlay.clone();
+                trial.insert(
+                    key.clone(),
+                    Some(StoredEntry {
+                        entry: Arc::new(LedgerEntry {
+                            last_modified_ledger_seq: edit.ledger.sequence,
+                            data: LedgerEntryData::ContractData(ContractDataEntry {
+                                ext: ExtensionPoint::V0,
+                                contract: k.contract.clone(),
+                                key: k.key.clone(),
+                                durability: k.durability,
+                                val,
+                            }),
+                            ext: ext.clone(),
                         }),
-                        ext,
+                        live_until,
+                        mark: Mark::Local,
                     }),
-                    live_until,
-                    mark: Mark::Local,
-                }),
-            );
-            if check(trial.clone()).ok() == Some(target) {
-                edit.overlay = trial;
-                return Ok(Some(json!({
-                    "key": key.to_xdr_base64(XDR_LIMITS)?,
-                    "describe": describe_key(key),
-                })));
+                );
+                if check(trial.clone()).ok() == Some(target) {
+                    edit.overlay = trial;
+                    return Ok(Some(json!({
+                        "key": key.to_xdr_base64(XDR_LIMITS)?,
+                        "describe": describe_key(key),
+                    })));
+                }
             }
         }
         Ok(None)
@@ -768,7 +787,7 @@ impl Twin {
         for _ in 0..count {
             let time = match interval {
                 Some(i) => latest.close_time + i.max(1),
-                None => now()?.max(latest.close_time + 1),
+                None => latest.now()?.max(latest.close_time + 1),
             };
             latest = self.close_empty(latest.sequence + 1, time, live)?;
         }
@@ -847,6 +866,10 @@ impl Twin {
         let state = LedgerState::of(&ledger)?;
         self.chain.write().unwrap().push(ledger, Vec::new());
         *self.ledger.write().unwrap() = state.clone();
+        self.log(Event::Close {
+            ledger: sequence,
+            time: close_time,
+        });
         Ok(state)
     }
 
@@ -858,6 +881,7 @@ impl Twin {
             overlay: self.overlay.read().unwrap().clone(),
             ledger: self.ledger(),
             chain: self.chain.read().unwrap().clone(),
+            journal: self.journal.read().unwrap().clone(),
         };
         let mut snapshots = self.snapshots.lock().unwrap();
         snapshots.next += 1;
@@ -879,6 +903,7 @@ impl Twin {
         let ledger = saved.ledger.sequence;
         *self.overlay.write().unwrap() = saved.overlay;
         *self.chain.write().unwrap() = saved.chain;
+        *self.journal.write().unwrap() = saved.journal;
         *self.ledger.write().unwrap() = saved.ledger;
         Ok(json!({"reverted": id, "latestLedger": ledger}))
     }
@@ -969,12 +994,6 @@ fn minimum_balance(account: &AccountEntry, base_reserve: u32) -> i64 {
     }
     (2 + i64::from(account.num_sub_entries) + sponsoring - sponsored) * i64::from(base_reserve)
         + selling
-}
-
-fn now() -> Result<u64> {
-    Ok(std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_secs())
 }
 
 fn impersonable(address: &str) -> Result<AccountId> {
@@ -1170,7 +1189,7 @@ fn balance_flags(val: &ScVal) -> Option<(bool, bool)> {
     Some((flag("authorized")?, flag("clawback")?))
 }
 
-fn i128_val(v: i128) -> ScVal {
+pub(crate) fn i128_val(v: i128) -> ScVal {
     ScVal::I128(Int128Parts {
         hi: (v >> 64) as i64,
         lo: v as u64,
@@ -1202,6 +1221,34 @@ fn replace_i128(val: &ScVal, current: i128, target: i128) -> Result<Option<ScVal
         }
         _ => Ok(None),
     }
+}
+
+/// Copies of `instance`, each with one value of its storage that holds
+/// `current` set to `target`. With `holder`, only values whose key names it.
+fn replace_in_instance(
+    instance: &ScContractInstance,
+    holder: Option<&ScAddress>,
+    current: i128,
+    target: i128,
+) -> Result<Vec<ScVal>> {
+    let mut out = Vec::new();
+    let Some(storage) = &instance.storage else {
+        return Ok(out);
+    };
+    for (i, item) in storage.iter().enumerate() {
+        if holder.is_some_and(|h| !mentions(&item.key, h)) {
+            continue;
+        }
+        if let Some(val) = replace_i128(&item.val, current, target)? {
+            let mut items = storage.0.to_vec();
+            items[i].val = val;
+            out.push(ScVal::ContractInstance(ScContractInstance {
+                executable: instance.executable.clone(),
+                storage: Some(ScMap(items.try_into()?)),
+            }));
+        }
+    }
+    Ok(out)
 }
 
 /// Whether `val` contains `address` anywhere inside it.
@@ -1260,6 +1307,31 @@ mod tests {
             Some(balance_value(9, true, false).unwrap())
         );
         assert_eq!(balance_flags(&sac), Some((true, false)));
+    }
+
+    #[test]
+    fn replaces_a_supply_in_instance_storage() {
+        let instance = |supply: i128| ScContractInstance {
+            executable: ContractExecutable::StellarAsset,
+            storage: Some(ScMap(
+                [("Cap", 7), ("Decimals", 3), ("TotalSupply", supply)]
+                    .map(|(k, v)| ScMapEntry {
+                        key: symbol(k),
+                        val: i128_val(v),
+                    })
+                    .to_vec()
+                    .try_into()
+                    .unwrap(),
+            )),
+        };
+        // Both values that hold 7 are offered; the caller tries each.
+        let found = replace_in_instance(&instance(7), None, 7, 9).unwrap();
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[1], ScVal::ContractInstance(instance(9)));
+        let holder = ScAddress::Account(zero_account());
+        assert!(replace_in_instance(&instance(7), Some(&holder), 7, 9)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

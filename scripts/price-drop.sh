@@ -4,7 +4,8 @@
 # Nothing is sent to mainnet. The steps are in scripts/price_drop.py.
 #
 # Needs: Rust (cargo), the Stellar CLI, python3, and internet access to
-# mainnet.sorobanrpc.com. Set TWIN_PORT if port 8000 is taken.
+# mainnet.sorobanrpc.com. Set TWIN_PORT if port 8000 is taken, and
+# TWIN_BUNDLE=<file> to save a bundle of the rehearsal for a receipt.
 set -euo pipefail
 
 PORT="${TWIN_PORT:-8000}"

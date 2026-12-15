@@ -1,4 +1,6 @@
+mod conformance;
 mod dev_accounts;
+mod receipt;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -28,6 +30,15 @@ struct Cli {
 enum Command {
     /// Fork a network at its latest ledger and serve the copy over JSON-RPC.
     Fork(ForkArgs),
+    /// Replay recent transactions and compare the outcome with the network's
+    /// own records.
+    Conformance(conformance::Args),
+    /// Save what a running Twin did as a bundle anyone can replay, and print
+    /// the receipt to post for it.
+    Receipt(receipt::MakeArgs),
+    /// Check a posted receipt: its bundle's hashes, the recorded state
+    /// against the real network, and the results by replaying them.
+    Verify(receipt::VerifyArgs),
     /// Print the dev accounts every fork funds, with their secret keys.
     Accounts {
         /// How many to print.
@@ -54,11 +65,20 @@ struct ForkArgs {
     /// Refuse to serve entries Twin cannot prove are exact at the fork ledger.
     #[arg(long)]
     strict: bool,
+    /// Do not read the ledgers the network closes after the fork. Saves
+    /// bandwidth, but entries that change after the fork are then served as
+    /// they are when read, marked unverified.
+    #[arg(long)]
+    no_follow: bool,
     /// Accept signatures from keys that control accounts on mainnet. A
     /// signature made for Twin with such a key could be replayed on mainnet,
     /// so Twin refuses them unless you pass this.
     #[arg(long)]
     allow_real_keys: bool,
+    /// Also answer web pages from this origin, such as https://example.com,
+    /// or * for any site. Pages on localhost are always answered. Repeatable.
+    #[arg(long, value_name = "ORIGIN")]
+    allow_origin: Vec<String>,
     /// How many dev accounts to fund. Their keys are random, made once per
     /// install; `twin accounts` prints them.
     #[arg(long, default_value_t = 10)]
@@ -75,11 +95,25 @@ fn main() -> Result<()> {
                 .unwrap_or_else(|_| "info".into()),
         )
         .with_target(false)
+        .with_writer(std::io::stderr)
         .init();
     match Cli::parse().command {
         Command::Fork(args) => fork(args),
+        Command::Conformance(args) => conformance::run(args),
+        Command::Receipt(args) => receipt::make(args),
+        Command::Verify(args) => receipt::verify(args),
         Command::Accounts { count } => accounts(count),
     }
+}
+
+/// The endpoint to read `network` from: `rpc` if given, else a public one.
+fn upstream_url(network: &str, rpc: Option<&str>) -> Result<String> {
+    Ok(match (rpc, network) {
+        (Some(url), _) => url.to_string(),
+        (None, "mainnet") => MAINNET_RPC.to_string(),
+        (None, "testnet") => TESTNET_RPC.to_string(),
+        (None, other) => bail!("unknown network {other:?}; use mainnet or testnet, or pass --rpc"),
+    })
 }
 
 fn accounts(count: usize) -> Result<()> {
@@ -99,12 +133,7 @@ fn accounts(count: usize) -> Result<()> {
 }
 
 fn fork(args: ForkArgs) -> Result<()> {
-    let upstream_url = match (&args.rpc, args.network.as_str()) {
-        (Some(url), _) => url.clone(),
-        (None, "mainnet") => MAINNET_RPC.to_string(),
-        (None, "testnet") => TESTNET_RPC.to_string(),
-        (None, other) => bail!("unknown network {other:?}; use mainnet or testnet, or pass --rpc"),
-    };
+    let upstream_url = upstream_url(&args.network, args.rpc.as_deref())?;
     let addr = SocketAddr::new(args.host, args.port);
     // Binding can succeed beside a server already listening on every
     // interface, and would then take its local traffic. Refuse instead.
@@ -125,6 +154,7 @@ fn fork(args: ForkArgs) -> Result<()> {
         strict: args.strict,
         allow_real_keys: args.allow_real_keys,
         sequence_offset: SEQUENCE_OFFSET,
+        follow: !args.no_follow,
     })
     .context("starting the fork")?;
     let dev = dev_accounts::load(args.dev_accounts)?;
@@ -167,5 +197,6 @@ fn fork(args: ForkArgs) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    runtime.block_on(stellar_twin_rpc::serve(Arc::new(twin), addr))
+    let origins = stellar_twin_rpc::Origins::new(args.allow_origin);
+    runtime.block_on(stellar_twin_rpc::serve(Arc::new(twin), addr, origins))
 }

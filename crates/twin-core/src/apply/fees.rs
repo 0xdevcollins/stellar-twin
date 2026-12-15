@@ -1,6 +1,5 @@
 //! Soroban resource fees, computed the way stellar-core computes them.
 
-use super::frame::Frame;
 use crate::network::Settings;
 use crate::XDR_LIMITS;
 use anyhow::Result;
@@ -50,8 +49,8 @@ pub fn disk_read_entries(data: &SorobanTransactionData, is_restore: bool) -> u32
 
 /// The size stellar-core charges for: the transaction envelope, or for a fee
 /// bump, the inner transaction as a standalone envelope.
-pub fn tx_size(frame: &Frame) -> Result<u32> {
-    let bytes = match &frame.envelope {
+pub fn tx_size(envelope: &TransactionEnvelope) -> Result<u32> {
+    let bytes = match envelope {
         TransactionEnvelope::TxFeeBump(e) => {
             let soroban_env_host::xdr::FeeBumpTransactionInnerTx::Tx(inner) = &e.tx.inner_tx;
             TransactionEnvelope::Tx(TransactionV1Envelope {

@@ -52,12 +52,35 @@ pub struct Closing<'a> {
     pub modules: &'a modules::Modules,
     /// Accounts acting without their keys (crate::impersonate).
     pub impersonation: Option<&'a crate::impersonate::Impersonation>,
+    /// Where the transaction sat in the ledger it is replayed from; None for
+    /// a transaction Twin applies in a ledger of its own.
+    pub placement: Option<Placement>,
+}
+
+/// What a transaction's place in its original ledger decided.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Placement {
+    /// The inclusion fee per operation its part of the transaction set paid.
+    pub base_fee: i64,
+    /// The seed of the host's random number generator.
+    pub prng_seed: [u8; 32],
+}
+
+/// stellar-core seeds each transaction's random numbers from the hash of the
+/// transaction set and the transaction's index in the ledger.
+pub fn prng_seed(tx_set_hash: [u8; 32], index: u64) -> [u8; 32] {
+    let mut input = tx_set_hash.to_vec();
+    input.extend_from_slice(&index.to_be_bytes());
+    sha256(&input)
 }
 
 /// A ledger Twin closed, with everything to store.
 pub struct Closed {
     pub ledger: ClosedLedger,
     pub record: TxRecord,
+    /// The seed of the host's random number generator; None for a classic
+    /// transaction.
+    pub prng_seed: Option<[u8; 32]>,
     /// The entries the ledger wrote, to commit to the overlay.
     pub writes: Vec<(LedgerKey, Option<StoredEntry>)>,
 }
@@ -88,6 +111,7 @@ pub fn apply(
         network_id,
         modules,
         impersonation,
+        placement,
     } = ledger;
     let seq = prev.ledger_seq + 1;
     let mut w = Working::new(view, seq);
@@ -99,7 +123,7 @@ pub fn apply(
 
     // Fee processing: charge the declared resource fee in full plus the
     // inclusion fee at the base fee per operation, capped by the balance.
-    let base_fee = i64::from(prev.base_fee);
+    let base_fee = placement.map_or(i64::from(prev.base_fee), |p| p.base_fee);
     let full_fee = frame
         .fee_bump
         .as_ref()
@@ -165,6 +189,7 @@ pub fn apply(
 
     // The host's call frames, for twin_trace; none for classic operations.
     let recorder = crate::trace::Recorder::default();
+    let mut seed = None;
     let applied = if is_classic {
         let env = classic::Env {
             network_id,
@@ -195,18 +220,22 @@ pub fn apply(
             ..Default::default()
         };
         settings.fill_ledger_info(&mut ledger_info);
-        // stellar-core seeds each transaction's PRNG from the transaction set
-        // hash and the transaction's index in the ledger.
-        let tx_set = chain::tx_set(parent_hash, base_fee, &[(frame.envelope.clone(), true)])?;
-        let mut seed_input = chain::xdr_hash(&tx_set)?.to_vec();
-        seed_input.extend_from_slice(&0u64.to_be_bytes());
+        let prng_seed = match placement {
+            Some(p) => p.prng_seed,
+            None => {
+                let tx_set =
+                    chain::tx_set(parent_hash, base_fee, &[(frame.envelope.clone(), true)])?;
+                prng_seed(chain::xdr_hash(&tx_set)?, 0)
+            }
+        };
+        seed = Some(prng_seed);
         let cx = OpContext {
             settings,
             ledger_info,
             data,
             tx_size: checked.tx_size,
             is_restore: matches!(op.body, OperationBody::RestoreFootprint(_)),
-            prng_seed: sha256(&seed_input),
+            prng_seed,
             modules,
             impersonation,
             recorder: &recorder,
@@ -411,6 +440,7 @@ pub fn apply(
     Ok(Closed {
         ledger,
         record,
+        prng_seed: seed,
         writes: w.into_writes(),
     })
 }

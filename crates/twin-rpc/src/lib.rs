@@ -4,6 +4,7 @@
 mod cheats;
 mod fee_stats;
 mod history;
+mod origins;
 
 use anyhow::Result;
 use axum::extract::{Query, State};
@@ -11,6 +12,8 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use base64::Engine;
+pub use origins::Origins;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::net::SocketAddr;
@@ -29,17 +32,21 @@ struct App {
     twin: Arc<Twin>,
 }
 
-pub fn router(twin: Arc<Twin>) -> Router {
+pub fn router(twin: Arc<Twin>, origins: Origins) -> Router {
     Router::new()
         .route("/", post(rpc).get(index))
         .route("/friendbot", get(friendbot).post(friendbot))
         .route("/friendbot/", get(friendbot).post(friendbot))
         .with_state(App { twin })
+        .layer(axum::middleware::from_fn_with_state(
+            origins,
+            origins::check,
+        ))
 }
 
-pub async fn serve(twin: Arc<Twin>, addr: SocketAddr) -> Result<()> {
+pub async fn serve(twin: Arc<Twin>, addr: SocketAddr, origins: Origins) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, router(twin))
+    axum::serve(listener, router(twin, origins))
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
         })
@@ -51,7 +58,7 @@ async fn index(State(app): State<App>) -> Json<Value> {
     Json(json!({
         "twin": env!("CARGO_PKG_VERSION"),
         "about": "A writable copy of a Stellar network. POST JSON-RPC here.",
-        "info": app.twin.info(),
+        "info": app.twin.info().unwrap_or_default(),
     }))
 }
 
@@ -209,7 +216,13 @@ async fn dispatch(app: &App, host: &str, method: &str, params: Value) -> Result<
             blocking(move || send_transaction(&twin, params)).await
         }
         "getFeeStats" => blocking(move || fee_stats::get_fee_stats(&twin)).await,
-        "twin_info" => blocking(move || Ok(twin.info())).await,
+        "twin_info" => {
+            blocking(move || {
+                twin.info()
+                    .map_err(|e| RpcError::internal(format!("{e:#}")))
+            })
+            .await
+        }
         m if m.starts_with("twin_") => {
             let method = m.to_string();
             blocking(move || {
@@ -372,16 +385,23 @@ async fn friendbot(State(app): State<App>, Query(q): Query<FriendbotQuery>) -> R
     let address = addr.clone();
     let outcome = tokio::task::spawn_blocking(move || twin.friendbot(&address)).await;
     match outcome {
-        Ok(Ok(FriendbotOutcome::Funded)) => (
-            StatusCode::OK,
+        Ok(Ok(FriendbotOutcome::Funded(hash))) => {
+            let chain = app.twin.chain();
+            let Some(tx) = chain.tx(&hash) else {
+                return problem(StatusCode::INTERNAL_SERVER_ERROR, "transaction not found");
+            };
+            // Field names as Horizon's, which testnet's friendbot answers with.
+            let base64 = base64::engine::general_purpose::STANDARD;
             Json(json!({
                 "successful": true,
-                "account": addr,
-                "startingBalance": "10000.0000000",
-                "twin": "Twin wrote this account entry directly; no transaction was applied",
-            })),
-        )
-            .into_response(),
+                "hash": hex::encode(hash),
+                "ledger": tx.ledger,
+                "envelope_xdr": base64.encode(&tx.envelope),
+                "result_xdr": base64.encode(&tx.result),
+                "result_meta_xdr": base64.encode(&tx.meta),
+            }))
+            .into_response()
+        }
         // The wording matches testnet's friendbot, which the Stellar CLI
         // treats as success.
         Ok(Ok(FriendbotOutcome::AlreadyFunded)) => problem(

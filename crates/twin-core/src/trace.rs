@@ -637,8 +637,8 @@ fn abbreviate(s: &str) -> String {
     }
 }
 
-/// A value, short enough for one line of a trace.
-fn short(v: &ScVal, names: Names) -> String {
+/// A value, short enough for one line.
+pub(crate) fn short(v: &ScVal, names: Names) -> String {
     match v {
         ScVal::Void => "()".into(),
         ScVal::Bool(b) => b.to_string(),

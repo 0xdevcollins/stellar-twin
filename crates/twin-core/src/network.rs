@@ -35,8 +35,8 @@ pub struct Settings {
     pub frozen_keys: Vec<Vec<u8>>,
     /// Transactions allowed to touch frozen keys anyway.
     pub freeze_bypass_txs: Vec<Hash>,
-    /// The latest live Soroban state size the network sampled, in bytes.
-    /// Twin reports it in ledger close meta.
+    /// The average of the live Soroban state sizes the network sampled, in
+    /// bytes. Rent fees depend on it, and ledger close meta reports it.
     pub live_state_size: u64,
 }
 
@@ -63,19 +63,22 @@ fn take(
         .with_context(|| format!("the network has no {id:?} setting"))
 }
 
+pub fn setting_key(id: ConfigSettingId) -> LedgerKey {
+    LedgerKey::ConfigSetting(LedgerKeyConfigSetting {
+        config_setting_id: id,
+    })
+}
+
+/// The keys of every network setting.
+pub fn setting_keys() -> Vec<LedgerKey> {
+    ConfigSettingId::VARIANTS.map(setting_key).to_vec()
+}
+
 impl Settings {
     /// Reads every setting through `view`, in one batch.
     pub fn load(view: &View) -> Result<Self> {
         let ids = ConfigSettingId::VARIANTS;
-        let keys: Vec<LedgerKey> = ids
-            .iter()
-            .map(|id| {
-                LedgerKey::ConfigSetting(LedgerKeyConfigSetting {
-                    config_setting_id: *id,
-                })
-            })
-            .collect();
-        let found = view.get_many(&keys)?;
+        let found = view.get_many(&setting_keys())?;
         let mut entries = Vec::new();
         for (id, slot) in ids.iter().zip(found) {
             if let Some(stored) = slot {
@@ -99,7 +102,9 @@ impl Settings {
             _ => Vec::new(),
         };
         let live_state_size = match take(entries, ConfigSettingId::LiveSorobanStateSizeWindow) {
-            Ok(ConfigSettingEntry::LiveSorobanStateSizeWindow(w)) => w.last().copied().unwrap_or(0),
+            Ok(ConfigSettingEntry::LiveSorobanStateSizeWindow(w)) if !w.is_empty() => {
+                w.iter().fold(0u64, |sum, size| sum.saturating_add(*size)) / w.len() as u64
+            }
             _ => 0,
         };
         Ok(Self {
