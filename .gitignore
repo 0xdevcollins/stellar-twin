@@ -2,3 +2,5 @@
 /examples/*/target
 /examples/*/test_snapshots
 /.twin-cache
+/contracts/*/target
+/contracts/*/test_snapshots
