@@ -1,3 +1,4 @@
+mod conformance;
 mod dev_accounts;
 
 use anyhow::{bail, Context, Result};
@@ -28,6 +29,9 @@ struct Cli {
 enum Command {
     /// Fork a network at its latest ledger and serve the copy over JSON-RPC.
     Fork(ForkArgs),
+    /// Replay recent transactions and compare the outcome with the network's
+    /// own records.
+    Conformance(conformance::Args),
     /// Print the dev accounts every fork funds, with their secret keys.
     Accounts {
         /// How many to print.
@@ -84,11 +88,23 @@ fn main() -> Result<()> {
                 .unwrap_or_else(|_| "info".into()),
         )
         .with_target(false)
+        .with_writer(std::io::stderr)
         .init();
     match Cli::parse().command {
         Command::Fork(args) => fork(args),
+        Command::Conformance(args) => conformance::run(args),
         Command::Accounts { count } => accounts(count),
     }
+}
+
+/// The endpoint to read `network` from: `rpc` if given, else a public one.
+fn upstream_url(network: &str, rpc: Option<&str>) -> Result<String> {
+    Ok(match (rpc, network) {
+        (Some(url), _) => url.to_string(),
+        (None, "mainnet") => MAINNET_RPC.to_string(),
+        (None, "testnet") => TESTNET_RPC.to_string(),
+        (None, other) => bail!("unknown network {other:?}; use mainnet or testnet, or pass --rpc"),
+    })
 }
 
 fn accounts(count: usize) -> Result<()> {
@@ -108,12 +124,7 @@ fn accounts(count: usize) -> Result<()> {
 }
 
 fn fork(args: ForkArgs) -> Result<()> {
-    let upstream_url = match (&args.rpc, args.network.as_str()) {
-        (Some(url), _) => url.clone(),
-        (None, "mainnet") => MAINNET_RPC.to_string(),
-        (None, "testnet") => TESTNET_RPC.to_string(),
-        (None, other) => bail!("unknown network {other:?}; use mainnet or testnet, or pass --rpc"),
-    };
+    let upstream_url = upstream_url(&args.network, args.rpc.as_deref())?;
     let addr = SocketAddr::new(args.host, args.port);
     // Binding can succeed beside a server already listening on every
     // interface, and would then take its local traffic. Refuse instead.
