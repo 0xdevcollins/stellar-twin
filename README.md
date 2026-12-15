@@ -38,11 +38,17 @@ today:
   mainnet for ledgers at or before it.
 - Replay guards, so nothing done on Twin can be replayed on mainnet (see
   "Sending transactions" below).
-- A friendbot at `/friendbot`, so `stellar keys fund` works unchanged.
-- A mark on every entry served (`twinMark`: `exact`, `unverified` or
-  `local`), counts in `twin_info`, and `--strict` to refuse unverified entries.
-- `scripts/compare-simulation.py`, which sends one transaction to Twin and to
-  mainnet and compares the answers field by field.
+- A friendbot at `/friendbot`, so `stellar keys fund` and the JS SDK's
+  `fundAddress` work unchanged.
+- State as it was at the fork, even after mainnet changes it: Twin reads each
+  ledger mainnet closes and keeps the value every changed entry had before.
+- A mark on every entry served (`twinMark`: `exact`, `recovered`,
+  `unverified` or `local`), counts in `twin_info`, and `--strict` to refuse
+  unverified entries.
+- `twin conformance`, which replays recent mainnet transactions and compares
+  every result with mainnet's own record (see "How exact is it?").
+- Rehearsal receipts: `twin receipt` saves what you did on a Twin as a bundle
+  anyone can replay, and `twin verify` checks one (see "Receipts").
 - Cheat methods (`twin_*`, below): set any balance, token holding, contract
   storage, ledger entry or contract code; act as any account without its
   keys; mine ledgers and move time forward (TTLs expire as they would);
@@ -51,10 +57,11 @@ today:
   arguments, return values, events, auth, CPU and memory per call, and the
   fee breakdown.
 - Random dev accounts for each install, funded when Twin forks.
+- `js/`: a typed client for the `twin_*` methods and a test fixture that
+  starts a Twin, tested with the unmodified Stellar JS SDK 17.4.0.
 
 Not there yet: Twin keeps the fork in memory, so its state is gone when
-Twin stops. And for an entry mainnet changed after the fork, Twin cannot yet
-recover the value it had at the fork (see "How exact is it?").
+Twin stops. And it applies three of the classic operations, not all of them.
 
 ## How to run
 
@@ -95,6 +102,9 @@ positions:
    dev account filling it.
 6. `twin_trace` of the fill, then `twin_revert` to before the price drop.
 
+With `TWIN_BUNDLE=rehearsal.json`, it also saves the whole rehearsal as a
+bundle before the revert, for a receipt.
+
 The borrowers are ones that borrowed in the week before 15 December 2026;
 their positions are read live from the fork, so the numbers change as they
 do on mainnet. It takes about 20 seconds.
@@ -134,6 +144,8 @@ Drop `--send=no` from a call that changes state and Twin applies it.
 | `--host <ip>` | `127.0.0.1` | Address to listen on. The `twin_*` methods have no authentication, so keep this local. |
 | `--port <n>` | `8000` | Port to listen on. Twin refuses a port something else already answers on. |
 | `--strict` | off | Refuse to serve entries Twin cannot prove are exact at the fork ledger |
+| `--no-follow` | off | Do not read the ledgers mainnet closes after the fork. Saves bandwidth, but entries mainnet changes are then served as they are when read, marked `unverified` |
+| `--allow-origin <origin>` | none | Also answer web pages from this site, or `*` for any. Pages on localhost are always answered; Twin refuses other sites, since a browser would let them call it |
 | `--allow-real-keys` | off | Accept transactions signed by keys that control mainnet accounts (see below) |
 | `--dev-accounts <n>` | `10` | How many dev accounts to fund when Twin forks |
 | `--dev-balance <xlm>` | `10000` | XLM each dev account gets |
@@ -170,6 +182,8 @@ Stellar CLI prints (`{"symbol": "Admin"}`).
 | `twin_snapshot` | none | Saves the whole state; returns an `id` |
 | `twin_revert` | `id` | Goes back to that snapshot. Like Anvil, it uses up that snapshot and any later ones |
 | `twin_trace` | `hash` | The trace of a transaction Twin applied (below) |
+| `twin_drift` | none | The entries Twin has read that mainnet changed after the fork, with the ones whose only change is a longer time to live listed apart |
+| `twin_bundle` | none | Everything needed to repeat this Twin's transactions offline (see "Receipts") |
 | `twin_accounts` | none | The dev accounts' addresses |
 | `twin_info` | none | The fork ledger, upstream, entry marks, impersonated accounts and snapshots |
 
@@ -245,7 +259,8 @@ mainnet, so Twin has three guards:
 - Twin never forwards a transaction anywhere.
 - Every account copied from mainnet has 10^18 added to its sequence number.
   A transaction built against Twin carries that sequence number, so
-  mainnet rejects it.
+  mainnet rejects it. A transaction can also name a lower sequence number it
+  accepts (`minSeqNum`); Twin refuses one low enough for mainnet to accept.
 - A Soroban authorization entry carries no sequence number, so the offset
   does not protect it. Twin therefore refuses any transaction signed by a
   key that controls a mainnet account: the key's own account exists on
@@ -268,26 +283,153 @@ settings are exact by construction.
 
 Every entry records the ledger it was last modified in. If that is at or
 before the fork ledger, the value is exactly mainnet's value at the fork, and
-Twin marks it `exact`. If mainnet changed the entry after the fork and before
-Twin first read it, Twin serves the newer value and marks it `unverified`;
-`--strict` refuses those instead. Entries Twin itself writes are marked
-`local`. `twin_info` reports how many entries carry each mark.
+Twin marks it `exact`.
+
+Mainnet keeps changing entries after the fork. A ledger's meta holds the value
+each entry had before the change, so Twin reads every ledger mainnet closes and
+keeps the first such value for each entry. An entry mainnet changed is then
+served as it was at the fork, marked `recovered`. If Twin cannot prove a value,
+it serves the newest one and marks it `unverified`; `--strict` refuses those
+instead. Entries Twin itself writes are marked `local`. `twin_info` reports how
+many entries carry each mark, and `twin_drift` lists what mainnet has changed.
+
+Temporary contract entries have one gap. Stellar RPC leaves them out once they
+expire, and no ledger's meta records that moment. So a temporary entry mainnet
+does not have when Twin first reads it, such as an old oracle price, may have
+been there at the fork. Twin serves it as absent and marks it `unverified`.
+Reading what you need soon after the fork makes this rare. (Nonces are
+temporary too, but random, so a new one was never there.)
+
+`scripts/check-recovery.py` checks this against mainnet: it reads busy entries
+from mainnet right after the fork, waits until mainnet has changed them, then
+asks Twin. On 15 December 2026 mainnet had changed 22 of them (10 liquidity
+pools, 5 trust lines, 4 contract entries and 3 accounts), and Twin returned all
+22 as they were at the fork.
+
+### Conformance
+
+`twin conformance` replays transactions mainnet has already applied. It picks
+them from recent ledgers, spread over eight kinds (contract calls plain,
+fee-bumped and failed, restores, TTL extensions, and classic transactions
+plain, fee-bumped and failed) and over as many different contracts as it can.
+For each one it rebuilds the state it ran on from mainnet's ledger meta,
+applies it, and compares the outcome with mainnet's record byte for byte:
+
+- the result code, return value, events and every entry change;
+- separately, every fee charged and refunded, and the fee events.
+
+On 15 December 2026 Twin replayed 969 transactions from ledgers 66005495 to
+66006494, calling 121 different contracts. All 969 matched, and so did all 969
+fees. Another 31 were picked but skipped, because mainnet's records no longer
+say what they read. The [full report](conformance/2026-12-15.json) lists every
+transaction.
+
+| Kind | In those ledgers | Replayed | Matched | Fees matched | Skipped |
+|---|---|---|---|---|---|
+| Contract call | 1,488 | 161 | 161 | 161 | 5 |
+| Contract call, fee bump | 56,613 | 161 | 161 | 161 | 5 |
+| Contract call, failed | 2,002 | 147 | 147 | 147 | 19 |
+| Restores archived entries | 5 | 3 | 3 | 3 | 2 |
+| Extends TTLs | 0 | 0 | 0 | 0 | 0 |
+| Payment, new account or trust line | 7,515 | 166 | 166 | 166 | 0 |
+| The same, fee bump | 2,028 | 166 | 166 | 166 | 0 |
+| The same, failed | 1,042 | 165 | 165 | 165 | 0 |
+
+Those ledgers held 218,838 transactions, of which Twin applies the kinds above
+(70,693); the other 148,145 use classic operations it does not apply.
+
+```bash
+./target/release/twin conformance --count 50
+```
+
+What this does and does not say:
+
+- It covers the operations Twin applies. Transactions with other classic
+  operations, such as offers and path payments, are counted but not replayed.
+  No transaction in those ledgers only extended a TTL, so that operation is not
+  covered by the rate.
+- Two things are left out of the comparison, because Stellar RPC does not
+  expose them or their order depends on stellar-core's internal state: the
+  order of an operation's changes to different entries, and the ledger a TTL
+  was last modified in before the transaction.
+- A match is not automatic. In a run of 400 transactions, starting from a wrong
+  close time or a fee payer's balance off by one stroop broke every match, and
+  contract amounts off by one broke 9.
+- The rate says nothing about two inputs: a wrong random seed, or a wrong size
+  of mainnet's live state (which sets rent fees), broke none of the 400. Twin
+  takes both from mainnet's records.
+- If mainnet's records no longer say what a transaction read, such as a
+  temporary entry that has expired since, it is skipped and counted.
+
+### Simulation
 
 Simulation uses soroban-simulation 30.0.1, the crate Stellar RPC 30.0.1 uses,
 and follows Stellar RPC's request checks, auth-mode rules, resource
 adjustments and response fields.
 
-On 15 December 2026, `scripts/compare-demo.sh` forked mainnet at ledger 66001023 and compared eight calls on three mainnet
-contracts (the native XLM token, a stableswap
-pool and a Wasm token). Seven matched mainnet in every field: return value,
+On 15 December 2026, `scripts/compare-demo.sh` forked mainnet at ledger
+66001023 and compared eight calls on three mainnet contracts (the native XLM
+token, a stableswap pool and a Wasm token). Seven matched mainnet in every field: return value,
 auth, footprint, resources and fee. The eighth, the pool's `get_reserves`,
 differed because mainnet traded against the pool after the fork; the script
 reports such cases as drift and checks them against mainnet's own records.
-That is a sample of eight calls, not a conformance rate.
+That is a sample of eight calls.
+
+## Receipts
+
+A receipt is a short record on a public network that says: from this state of
+mainnet, these transactions gave these results. Attach one to a governance
+proposal or an upgrade, and anyone can check it without trusting you or
+running your setup.
+
+```bash
+# 1. Rehearse on a Twin, then save what it did.
+./target/release/twin receipt --out bundle.json --url https://example.com/bundle.json
+
+# 2. Publish bundle.json there, and post the receipt with the command it prints.
+
+# 3. Anyone can check a receipt by its id.
+./target/release/twin verify 1
+```
+
+Receipt 1 is the liquidation from `scripts/price-drop.sh`. Its bundle is
+`receipts/blend-liquidation.json`; add `--bundle receipts/blend-liquidation.json`
+to check your copy instead of downloading it.
+
+A bundle holds the mainnet entries the transactions read, each with the ledger
+it was last modified in, the fork ledger's header, the transactions, and what
+each one did. The receipt holds the SHA-256 of each part. `twin verify`
+
+1. reads the receipt, downloads the bundle, and checks the hashes;
+2. compares the recorded entries with mainnet. An entry that has changed since
+   the fork, or is not there now, cannot be compared, and it says how many
+   those are, so check a receipt early. It checks the ledger header too, while
+   the endpoint still has that ledger (about a week);
+3. replays the transactions offline and compares every result.
+
+It also lists the accounts that were impersonated, the entries that were set
+directly, and the temporary entries taken as absent, so a reader sees what the
+rehearsal assumed.
+
+Bundles never contain signatures, so no one can submit a rehearsed transaction
+to mainnet. A replay therefore takes it that each account signed. That is why
+a transaction cannot be bundled if a contract account (`C...`), a delegate or
+an extra signer authorizes it: only the signature would show the outcome.
+
+A receipt proves that a rehearsal can be repeated from state that matches
+mainnet. It does not prove that Twin behaves as mainnet does; that is what the
+conformance rate is for.
+
+The contract is `contracts/receipts`. `post(poster, receipt)` needs the
+poster's authorization and returns an id, `get(id)` returns the receipt and who
+posted it, and `count()` the number posted. It has no owner and cannot be
+upgraded, and a receipt cannot be changed.
 
 ## What is simulated rather than real
 
-- Friendbot and the cheat methods write entries directly. No transaction is
+- Friendbot sends real transactions, from an account of Twin's own that it
+  fills with XLM as needed.
+- The cheat methods write entries directly. No transaction is
   applied, no event is emitted, and XLM or tokens they give do not come from
   any other account. `twin_deal` with `adjustSupply` keeps a token's total
   supply in step; the others do not.
@@ -302,9 +444,11 @@ That is a sample of eight calls, not a conformance rate.
   one signature check per authorizing account. The extra signer makes the
   account entry the host reads slightly larger, so CPU use can differ a
   little from a real signature's.
-- Each transaction closes a ledger of its own, at the wall-clock time (or
-  one second after the previous ledger, if that is later). Mainnet closes a
-  ledger about every 5 seconds, holding many transactions.
+- Each transaction closes a ledger of its own, at the time on Twin's clock:
+  the real time, plus however far `twin_warp` or `twin_mine` moved it.
+  Ledgers closed within the same second share their close time. Mainnet
+  closes a ledger about every 5 seconds, holding many transactions, and each
+  closes later than the last.
 - Twin keeps no bucket list, so its ledger headers carry the fork ledger's
   bucket list hash unchanged. Its ledgers have no SCP signatures. Nothing a
   client reads depends on either.
@@ -336,10 +480,9 @@ That is a sample of eight calls, not a conformance rate.
   simulation; Twin derives the seed from the transaction and the ledger, so
   the same simulation gives the same answer twice.
 - `xdrFormat: "json"` is not supported yet; base64 is.
-- A key mainnet has no entry for is reported as absent, but Twin cannot yet
-  tell whether it existed at the fork and was deleted afterwards.
-- A change that only extends an entry's time to live does not change its
-  last-modified ledger, so Twin does not see it as a change.
+- With `--no-follow`, a key mainnet has no entry for is reported as absent
+  even if it existed at the fork and was deleted afterwards, and a longer time
+  to live is not seen as a change.
 - Twin does not cap a simulation's reads or memory the way Stellar RPC does.
 
 ## Existing tools and how Twin differs
@@ -360,20 +503,40 @@ That is a sample of eight calls, not a conformance rate.
 ## Layout
 
 ```
-crates/twin-core        state layers, upstream fetcher, simulation, friendbot,
-                        Twin's ledgers, and applying transactions (apply/)
+crates/twin-core        state layers, ledger follower, simulation, applying
+                        transactions (apply/), conformance, bundles
 crates/twin-rpc         JSON-RPC server
-crates/twin-cli         the twin binary
+crates/twin-cli         the twin binary: fork, conformance, receipt, verify
+contracts/receipts      the receipts contract
+js/                     TypeScript client and test fixture
+conformance/            full reports of published conformance runs
+receipts/               the Blend liquidation as a bundle, replayed by the tests
 examples/counter        a small contract for the demo
-scripts/                the demos and the comparison script
+scripts/                the demos, and checks against mainnet
 ```
 
-Run the tests with `cargo test`. The unit tests need no network.
+Run the tests with `cargo test`, here and in `contracts/receipts`. They need no
+network. `js/README.md` says how to run the JS tests, which do.
 
 ## On-chain
 
-Nothing yet. Twin runs on your machine, and transactions applied on a Twin
-are not on any public network.
+The receipts contract is on Stellar testnet:
+
+| What | Where |
+|---|---|
+| Contract | [`CDVOOOD7QPDWSREQERVA4LDVBYAXSN7ORQLWBBL7GCWHNZ4FYBGBGXHO`](https://stellar.expert/explorer/testnet/contract/CDVOOOD7QPDWSREQERVA4LDVBYAXSN7ORQLWBBL7GCWHNZ4FYBGBGXHO) |
+| Its code, uploaded | [`0b42bb7c…`](https://stellar.expert/explorer/testnet/tx/0b42bb7c828dd6d2edf2ff8313124a4c237c816a031be4a1b21a0cccfda9ef30) |
+| Deployed | [`281bf99a…`](https://stellar.expert/explorer/testnet/tx/281bf99a73b8796476754d0640663524df6eac448b2bba08d2f5b7f47e87c364) |
+| Receipt 1 posted | [`314bf50f…`](https://stellar.expert/explorer/testnet/tx/314bf50f0ec14e91bbfe95a5ba58dc9608a223fb49b38f05f1f523836d987f75) |
+| Posted by | `GD5NB64RJXNYJMBUJLANBSIMVKQHBIU3C4B7X7O4H7JEXNMKJ225X2FP` |
+
+The code's hash is
+`b9e04d9e3b9cc1d82507ecdc685f404029032d59ecf2790bebabbf654e75ca66`, which is
+what `stellar contract build` gave for `contracts/receipts` with Stellar CLI
+30.0.1. Testnet is reset from time to time, which erases contracts on it.
+
+Twin itself runs on your machine. Transactions applied on a Twin are not on any
+public network.
 
 ## License
 
