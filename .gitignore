@@ -1,4 +1,5 @@
 /target
+/dist
 /examples/*/target
 /examples/*/test_snapshots
 /.twin-cache
