@@ -75,7 +75,11 @@ export interface Impersonation {
 export interface TwinInfo {
   forkLedger: number;
   latestLedger: number;
-  upstream: string;
+  /** null when Twin is offline. */
+  upstream: string | null;
+  /** The file that keeps what Twin copied, if it was started with one. */
+  cache: string | null;
+  offline: boolean;
   networkPassphrase: string;
   protocolVersion: number;
   hostProtocolVersion: number;
@@ -88,6 +92,8 @@ export interface TwinInfo {
   snapshots: number;
   marks: { exact: number; recovered: number; unverified: number; local: number };
   absentKeys: number;
+  /** Keys an offline Twin was asked for that its cache does not hold. */
+  notInCache: number;
   upstreamCalls: number;
   /** Twin reads the ledgers the network closes after the fork, unless told not to. */
   follower: {

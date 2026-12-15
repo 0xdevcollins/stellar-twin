@@ -253,6 +253,7 @@ test("the sequence-number offset survives the SDK", async () => {
   // so its sequence number there never changes.
   const account = StrKey.encodeEd25519PublicKey(new Uint8Array(32));
   const { upstream, sequenceOffset } = await twin.info();
+  assert.ok(upstream);
   const onMainnet = (await new rpc.Server(upstream).getAccountEntry(account)).seqNum;
   const start = onMainnet + BigInt(sequenceOffset);
   assert.equal((await server.getAccountEntry(account)).seqNum, start);

@@ -5,6 +5,7 @@ mod receipt;
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -70,6 +71,15 @@ struct ForkArgs {
     /// they are when read, marked unverified.
     #[arg(long)]
     no_follow: bool,
+    /// Keep what Twin copies from the network in this file. If the file
+    /// exists, continue the fork it holds: the same ledger, entries and time.
+    /// What you did on the Twin is not kept.
+    #[arg(long, value_name = "FILE")]
+    cache: Option<PathBuf>,
+    /// Never use the network: serve what --cache holds. Anything else is
+    /// served as absent, marked unverified, with a warning.
+    #[arg(long, requires = "cache")]
+    offline: bool,
     /// Accept signatures from keys that control accounts on mainnet. A
     /// signature made for Twin with such a key could be replayed on mainnet,
     /// so Twin refuses them unless you pass this.
@@ -148,13 +158,24 @@ fn fork(args: ForkArgs) -> Result<()> {
             args.port
         );
     }
-    tracing::info!("forking {} from {upstream_url}", args.network);
+    match &args.cache {
+        Some(cache) if args.offline => {
+            tracing::info!("offline, from {}", cache.display());
+        }
+        Some(cache) if cache.exists() => tracing::info!(
+            "continuing the fork in {}, with {upstream_url}",
+            cache.display()
+        ),
+        _ => tracing::info!("forking {} from {upstream_url}", args.network),
+    }
     let twin = Twin::fork(TwinConfig {
         upstream_url,
         strict: args.strict,
         allow_real_keys: args.allow_real_keys,
         sequence_offset: SEQUENCE_OFFSET,
         follow: !args.no_follow,
+        cache: args.cache,
+        offline: args.offline,
     })
     .context("starting the fork")?;
     let dev = dev_accounts::load(args.dev_accounts)?;
@@ -175,6 +196,12 @@ fn fork(args: ForkArgs) -> Result<()> {
         fork.protocol_version,
         host_protocol()
     );
+    if args.offline {
+        tracing::warn!(
+            "offline, Twin cannot tell whether a key controls a mainnet account: do not sign \
+             with one that does"
+        );
+    }
     if !args.host.is_loopback() {
         tracing::warn!(
             "listening on {}: anyone who can reach this address can use Twin's methods",
@@ -198,5 +225,7 @@ fn fork(args: ForkArgs) -> Result<()> {
         .enable_all()
         .build()?;
     let origins = stellar_twin_rpc::Origins::new(args.allow_origin);
-    runtime.block_on(stellar_twin_rpc::serve(Arc::new(twin), addr, origins))
+    let twin = Arc::new(twin);
+    runtime.block_on(stellar_twin_rpc::serve(twin.clone(), addr, origins))?;
+    twin.save_cache()
 }

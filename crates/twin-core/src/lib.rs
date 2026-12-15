@@ -5,6 +5,7 @@
 
 pub mod apply;
 pub mod bundle;
+pub mod cache;
 pub mod chain;
 pub mod cheats;
 pub mod conformance;
@@ -29,10 +30,11 @@ use soroban_env_host::xdr::{
     WriteXdr,
 };
 use soroban_env_host::DEFAULT_XDR_RW_LIMITS;
-use state::{MainnetCopy, MarkCounts, Overlay, StoredEntry, View};
+use state::{Kept, MainnetCopy, Mark, MarkCounts, Overlay, Served, StoredEntry, View};
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
-use upstream::Upstream;
+use upstream::{LedgerRecord, NetworkInfo, Upstream};
 
 /// The XDR types Twin uses, re-exported so other crates use the same version.
 pub use friendbot::FriendbotOutcome;
@@ -61,6 +63,11 @@ pub struct TwinConfig {
     /// Read every ledger the network closes after the fork, so entries it
     /// changes can still be served as they were at the fork.
     pub follow: bool,
+    /// Keep what Twin copies from the network in this file. If it exists,
+    /// continue the fork it holds instead of making a new one.
+    pub cache: Option<PathBuf>,
+    /// Never use the network: serve what `cache` holds and nothing else.
+    pub offline: bool,
 }
 
 /// Twin's newest ledger. Until Twin closes ledgers of its own, this is the
@@ -70,9 +77,10 @@ pub struct LedgerState {
     pub sequence: u32,
     pub hash: String,
     pub close_time: u64,
-    /// Seconds Twin's clock is ahead of the real one, after twin_warp or
-    /// twin_mine moved it.
-    pub ahead: u64,
+    /// What to add to the real time to get the time on Twin's clock, in
+    /// seconds. twin_warp and twin_mine move the clock ahead; a fork
+    /// continued later is behind.
+    pub clock_offset: i64,
     pub protocol_version: u32,
     pub base_reserve: u32,
     /// LedgerHeader, base64.
@@ -82,13 +90,17 @@ pub struct LedgerState {
 }
 
 impl LedgerState {
-    /// The state after Twin closed `ledger`.
-    pub fn of(ledger: &chain::ClosedLedger) -> Result<Self> {
+    /// The state after Twin closed `ledger` on top of `previous`.
+    pub fn of(ledger: &chain::ClosedLedger, previous: &LedgerState) -> Result<Self> {
         Ok(Self {
             sequence: ledger.sequence,
             hash: hex::encode(ledger.hash),
             close_time: ledger.close_time,
-            ahead: ledger.close_time.saturating_sub(real_time()?),
+            // Only ever moved ahead: a ledger that took a second to close
+            // must not set the clock back by one.
+            clock_offset: previous
+                .clock_offset
+                .max(ledger.close_time as i64 - real_time()?),
             protocol_version: ledger.header.ledger_version,
             base_reserve: ledger.header.base_reserve,
             header_xdr: ledger.header.to_xdr_base64(DEFAULT_XDR_RW_LIMITS)?,
@@ -103,7 +115,8 @@ impl LedgerState {
     /// ledgers within a second share its time: moving the clock on for each
     /// would soon expire transactions made with the usual 30 second limit.
     pub fn now(&self) -> Result<u64> {
-        Ok((real_time()? + self.ahead).max(self.close_time))
+        let now = real_time()? + self.clock_offset;
+        Ok(u64::try_from(now).unwrap_or(0).max(self.close_time))
     }
 }
 
@@ -114,6 +127,8 @@ pub struct Twin {
     network_id: [u8; 32],
     fork: LedgerState,
     copy: Arc<MainnetCopy>,
+    /// Keeps `copy` on disk, if asked to.
+    cache: Option<Arc<cache::Cache>>,
     overlay: RwLock<Overlay>,
     ledger: RwLock<LedgerState>,
     /// Ledgers and transactions Twin closed after the fork.
@@ -138,45 +153,53 @@ pub struct Twin {
 }
 
 impl Twin {
-    /// Forks the network behind `config.upstream_url` at its latest ledger.
+    /// Forks the network behind `config.upstream_url` at its latest ledger,
+    /// or continues the fork that `config.cache` holds.
     pub fn fork(config: TwinConfig) -> Result<Self> {
-        let upstream = Arc::new(Upstream::new(&config.upstream_url)?);
-        let network = upstream.network().context("reading the upstream network")?;
-        let host = host_protocol();
-        if network.protocol_version > host {
-            bail!(
-                "upstream runs protocol {}, but this Twin's host supports protocol {host}; \
-                 Twin will not run old rules on a newer network, so update Twin",
-                network.protocol_version
-            );
-        }
+        let loaded = match &config.cache {
+            Some(path) => cache::load(path)?,
+            None => None,
+        };
+        let start = match loaded {
+            Some(loaded) => Start::resume(&config, loaded)?,
+            None if config.offline => bail!(
+                "an offline Twin needs a cache that an earlier run filled{}",
+                match &config.cache {
+                    Some(path) => format!(", and there is no {}", path.display()),
+                    None => String::new(),
+                }
+            ),
+            None => Start::new(&config)?,
+        };
+        let Start {
+            upstream,
+            passphrase,
+            record,
+            entries,
+            resumed,
+        } = start;
 
-        // The network settings are read first, in one call, and the ledger
-        // that call read them at becomes the fork ledger. Every setting is
-        // then exact by construction.
-        let setting_keys: Vec<String> = network::setting_keys()
-            .iter()
-            .map(|key| key.to_xdr_base64(DEFAULT_XDR_RW_LIMITS))
-            .collect::<Result<_, _>>()?;
-        let settings = upstream
-            .ledger_entries(&setting_keys)
-            .context("reading the network settings")?;
-        let fork_ledger = settings.latest_ledger;
-
-        let record = fetch_ledger(&upstream, fork_ledger)?;
         let header =
             LedgerHeaderHistoryEntry::from_xdr_base64(&record.header_xdr, DEFAULT_XDR_RW_LIMITS)
                 .context("decoding the fork ledger's header")?;
+        let close_time = header.header.scp_value.close_time.0;
         let fork = LedgerState {
-            sequence: fork_ledger,
-            hash: record.hash,
-            close_time: header.header.scp_value.close_time.0,
-            ahead: 0,
+            sequence: record.sequence,
+            hash: record.hash.clone(),
+            close_time,
+            // A fork continued later goes on from the fork ledger's time, not
+            // today's. Prices in it would otherwise be stale.
+            clock_offset: if resumed {
+                close_time as i64 - real_time()?
+            } else {
+                0
+            },
             protocol_version: header.header.ledger_version,
             base_reserve: header.header.base_reserve,
             header_xdr: header.header.to_xdr_base64(DEFAULT_XDR_RW_LIMITS)?,
-            metadata_xdr: Arc::new(record.metadata_xdr),
+            metadata_xdr: Arc::new(record.metadata_xdr.clone()),
         };
+        let host = host_protocol();
         if fork.protocol_version > host {
             bail!(
                 "the fork ledger runs protocol {}, but this Twin's host supports protocol {host}",
@@ -184,21 +207,32 @@ impl Twin {
             );
         }
 
-        let history = Arc::new(ForkHistory::new(fork_ledger, config.follow));
-        if config.follow {
+        let follow = config.follow && !config.offline;
+        let history = Arc::new(ForkHistory::new(fork.sequence, follow));
+        if follow {
             follow::start(&history, &config.upstream_url)?;
         }
         let copy = Arc::new(MainnetCopy::new(upstream.clone(), history, config.strict));
-        copy.insert_raw(settings.entries.as_deref().unwrap_or_default(), fork_ledger)?;
-        let network_id = Sha256::digest(network.passphrase.as_bytes()).into();
+        copy.restore(entries);
+        let cache = match &config.cache {
+            Some(path) if !config.offline => Some(cache::Cache::start(
+                path.clone(),
+                passphrase.clone(),
+                record,
+                copy.clone(),
+            )?),
+            _ => None,
+        };
+        let network_id = Sha256::digest(passphrase.as_bytes()).into();
         Ok(Self {
             config,
             upstream,
-            passphrase: network.passphrase,
+            passphrase,
             network_id,
             ledger: RwLock::new(fork.clone()),
             fork,
             copy,
+            cache,
             overlay: RwLock::new(Overlay::new()),
             chain: RwLock::new(Chain::default()),
             journal: RwLock::new(Default::default()),
@@ -210,6 +244,11 @@ impl Twin {
             friendbot_key: Mutex::new(random_key()?),
             dev_accounts: RwLock::new(Vec::new()),
         })
+    }
+
+    /// Writes the cache now, if there is one, instead of within a second.
+    pub fn save_cache(&self) -> Result<()> {
+        self.cache.as_ref().map_or(Ok(()), |cache| cache.save())
     }
 
     pub fn passphrase(&self) -> &str {
@@ -344,7 +383,7 @@ impl Twin {
                 overlay.insert(key, value);
             }
         }
-        let state = LedgerState::of(&closed.ledger)?;
+        let state = LedgerState::of(&closed.ledger, &latest)?;
         self.chain
             .write()
             .unwrap()
@@ -380,11 +419,14 @@ impl Twin {
             recovered,
             unverified,
             absent,
+            not_cached,
         } = self.copy.counts()?;
         Ok(json!({
             "forkLedger": self.fork.sequence,
             "latestLedger": self.ledger().sequence,
-            "upstream": self.upstream.url(),
+            "upstream": (!self.config.offline).then(|| self.upstream.url()),
+            "cache": self.config.cache,
+            "offline": self.config.offline,
             "networkPassphrase": self.passphrase,
             "protocolVersion": self.fork.protocol_version,
             "hostProtocolVersion": host_protocol(),
@@ -405,6 +447,7 @@ impl Twin {
                 "local": local,
             },
             "absentKeys": absent,
+            "notInCache": not_cached,
             "upstreamCalls": self.upstream.calls(),
             "follower": self.copy.history().status(),
         }))
@@ -414,6 +457,100 @@ impl Twin {
     pub fn drift(&self) -> Result<Value> {
         self.copy.drift()
     }
+}
+
+/// Where a fork starts from.
+struct Start {
+    upstream: Arc<Upstream>,
+    passphrase: String,
+    /// The fork ledger.
+    record: LedgerRecord,
+    /// What is known of the fork already.
+    entries: Vec<Kept>,
+    /// It is a fork an earlier Twin made.
+    resumed: bool,
+}
+
+impl Start {
+    /// A new fork, at the network's latest ledger.
+    fn new(config: &TwinConfig) -> Result<Self> {
+        let (upstream, network) = connect(config)?;
+        // The network settings are read first, in one call, and the ledger
+        // that call read them at becomes the fork ledger. Every setting is
+        // then exact by construction.
+        let setting_keys: Vec<String> = network::setting_keys()
+            .iter()
+            .map(|key| key.to_xdr_base64(DEFAULT_XDR_RW_LIMITS))
+            .collect::<Result<_, _>>()?;
+        let settings = upstream
+            .ledger_entries(&setting_keys)
+            .context("reading the network settings")?;
+        let fork_ledger = settings.latest_ledger;
+        let entries = settings
+            .entries
+            .iter()
+            .flatten()
+            .map(|raw| {
+                let (key, mut entry) = state::decode(raw)?;
+                entry.mark = Mark::Exact;
+                Ok(Kept {
+                    key,
+                    served: Served {
+                        entry: Some(entry),
+                        mark: Mark::Exact,
+                    },
+                    read_at: fork_ledger,
+                })
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            record: fetch_ledger(&upstream, fork_ledger)?,
+            upstream,
+            passphrase: network.passphrase,
+            entries,
+            resumed: false,
+        })
+    }
+
+    /// The fork a cache holds.
+    fn resume(config: &TwinConfig, loaded: cache::Loaded) -> Result<Self> {
+        let upstream = if config.offline {
+            Arc::new(Upstream::offline())
+        } else {
+            let (upstream, network) = connect(config)?;
+            if network.passphrase != loaded.network_passphrase {
+                bail!(
+                    "the cache holds a fork of {:?}, but {} serves {:?}",
+                    loaded.network_passphrase,
+                    config.upstream_url,
+                    network.passphrase
+                );
+            }
+            upstream
+        };
+        Ok(Self {
+            upstream,
+            passphrase: loaded.network_passphrase,
+            record: loaded.fork,
+            entries: loaded.entries,
+            resumed: true,
+        })
+    }
+}
+
+/// The upstream to copy from, if this Twin's host can run its protocol.
+fn connect(config: &TwinConfig) -> Result<(Arc<Upstream>, NetworkInfo)> {
+    let upstream = Arc::new(Upstream::new(&config.upstream_url)?);
+    let network = upstream.network().context("reading the upstream network")?;
+    let host = host_protocol();
+    if network.protocol_version > host {
+        bail!(
+            "upstream runs protocol {}, but this Twin's host supports protocol {host}; \
+             Twin will not run old rules on a newer network, so update Twin",
+            network.protocol_version
+        );
+    }
+    Ok((upstream, network))
 }
 
 /// What became of a transaction sent to Twin.
@@ -450,10 +587,10 @@ fn fetch_ledger(upstream: &Upstream, sequence: u32) -> Result<upstream::LedgerRe
 }
 
 /// The computer's clock, in Unix seconds.
-fn real_time() -> Result<u64> {
+fn real_time() -> Result<i64> {
     Ok(std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
-        .as_secs())
+        .as_secs() as i64)
 }
 
 /// A random ed25519 key from the operating system's generator.
@@ -461,4 +598,60 @@ fn random_key() -> Result<ed25519_dalek::SigningKey> {
     let mut seed = [0u8; 32];
     getrandom::getrandom(&mut seed).map_err(|e| anyhow!("no random bytes: {e}"))?;
     Ok(ed25519_dalek::SigningKey::from_bytes(&seed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(close_time: u64, clock_offset: i64) -> LedgerState {
+        LedgerState {
+            sequence: 1,
+            hash: String::new(),
+            close_time,
+            clock_offset,
+            protocol_version: host_protocol(),
+            base_reserve: 1,
+            header_xdr: String::new(),
+            metadata_xdr: Default::default(),
+        }
+    }
+
+    fn close(close_time: u64, previous: &LedgerState) -> LedgerState {
+        let header = LedgerHeader {
+            ledger_version: host_protocol(),
+            ..Default::default()
+        };
+        let ledger = chain::ClosedLedger {
+            sequence: 2,
+            hash: [0; 32],
+            close_time,
+            header,
+            close_meta: Default::default(),
+            txs: Vec::new(),
+        };
+        LedgerState::of(&ledger, previous).unwrap()
+    }
+
+    #[test]
+    fn the_clock_of_a_resumed_fork_goes_on_from_the_fork() {
+        let week = 7 * 24 * 3600;
+        let then = real_time().unwrap() - week;
+        let fork = at(then as u64, -week);
+        let now = fork.now().unwrap();
+        assert!((then..then + 5).contains(&(now as i64)), "{now}");
+        // A ledger that closed a second ago does not set the clock back.
+        assert_eq!(close(then as u64 - 1, &fork).clock_offset, -week);
+        // twin_warp moves it ahead.
+        let warped = close(then as u64 + 1000, &fork);
+        assert!((-week + 990..=-week + 1000).contains(&warped.clock_offset));
+    }
+
+    #[test]
+    fn the_clock_of_a_new_fork_is_the_real_one() {
+        let real = real_time().unwrap();
+        let fork = at(real as u64 - 5, 0);
+        assert_eq!(close(real as u64 - 1, &fork).clock_offset, 0);
+        assert!(fork.now().unwrap() as i64 >= real);
+    }
 }

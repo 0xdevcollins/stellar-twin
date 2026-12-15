@@ -12,7 +12,7 @@
 use crate::follow::ForkHistory;
 use crate::upstream::{RawEntry, Upstream, MAX_KEYS_PER_CALL};
 use anyhow::{anyhow, bail, Context, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use soroban_env_host::storage::{EntryWithLiveUntil, SnapshotSource};
 use soroban_env_host::xdr::{
@@ -23,10 +23,11 @@ use soroban_env_host::{HostError, DEFAULT_XDR_RW_LIMITS};
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 /// How far Twin can vouch for an entry's value at the fork ledger.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Mark {
     /// Not changed on mainnet between the fork ledger and the ledger Twin
@@ -59,14 +60,24 @@ pub struct MarkCounts {
     pub unverified: u64,
     /// Keys with no entry at the fork, whatever their mark.
     pub absent: u64,
+    /// Keys an offline Twin was asked for that its cache does not hold.
+    pub not_cached: u64,
 }
 
 /// An answer from the copy. An absence has a mark of its own: a key with no
 /// entry upstream may have had one at the fork.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Served {
     pub entry: Option<StoredEntry>,
     pub mark: Mark,
+}
+
+/// An answer to keep for later, with the upstream ledger it was read at.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Kept {
+    pub key: LedgerKey,
+    pub served: Served,
+    pub read_at: u32,
 }
 
 struct Slot {
@@ -86,6 +97,11 @@ pub struct MainnetCopy {
     /// be newer than the fork can be replaced by its fork value.
     strict: bool,
     entries: RwLock<HashMap<LedgerKey, Slot>>,
+    /// Raised whenever `entries` changes.
+    revision: AtomicU64,
+    /// Keys served as absent because Twin is offline and its cache does not
+    /// hold them.
+    not_cached: AtomicU64,
 }
 
 impl MainnetCopy {
@@ -95,6 +111,8 @@ impl MainnetCopy {
             history,
             strict,
             entries: RwLock::new(HashMap::new()),
+            revision: AtomicU64::new(0),
+            not_cached: AtomicU64::new(0),
         }
     }
 
@@ -117,7 +135,61 @@ impl MainnetCopy {
             history: Arc::new(ForkHistory::new(fork_ledger, false)),
             strict: false,
             entries: RwLock::new(entries.into_iter().map(|(k, e)| (k, slot(e))).collect()),
+            revision: AtomicU64::new(0),
+            not_cached: AtomicU64::new(0),
         }
+    }
+
+    /// Puts back answers an earlier Twin kept for this fork.
+    pub fn restore(&self, kept: impl IntoIterator<Item = Kept>) {
+        for Kept {
+            key,
+            served,
+            read_at,
+        } in kept
+        {
+            // What was unverified then may yet be proven, by a follower that
+            // reads past the ledger it was read at.
+            let settled = served.mark != Mark::Unverified || self.is_offline();
+            let slot = Slot {
+                served,
+                read_at,
+                settled,
+            };
+            self.insert(key, slot);
+        }
+    }
+
+    /// Every answer given so far, sorted by key.
+    pub fn kept(&self) -> Result<Vec<Kept>> {
+        self.settle_all()?;
+        let entries = self.entries.read().unwrap();
+        let mut all: Vec<Kept> = entries
+            .iter()
+            .map(|(key, slot)| Kept {
+                key: key.clone(),
+                served: slot.served.clone(),
+                read_at: slot.read_at,
+            })
+            .collect();
+        all.sort_by(|a, b| a.key.cmp(&b.key));
+        Ok(all)
+    }
+
+    /// Differs from an earlier one if any answer was added or changed since.
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
+    fn is_offline(&self) -> bool {
+        self.upstream.as_ref().is_some_and(|u| u.is_offline())
+    }
+
+    /// The first value seen for a key wins.
+    fn insert(&self, key: LedgerKey, slot: Slot) {
+        let mut entries = self.entries.write().unwrap();
+        entries.entry(key).or_insert(slot);
+        self.revision.fetch_add(1, Ordering::Release);
     }
 
     pub fn fork_ledger(&self) -> u32 {
@@ -130,7 +202,10 @@ impl MainnetCopy {
 
     pub fn counts(&self) -> Result<MarkCounts> {
         self.settle_all()?;
-        let mut counts = MarkCounts::default();
+        let mut counts = MarkCounts {
+            not_cached: self.not_cached.load(Ordering::Relaxed),
+            ..Default::default()
+        };
         for slot in self.entries.read().unwrap().values() {
             if slot.served.entry.is_none() {
                 counts.absent += 1;
@@ -202,14 +277,13 @@ impl MainnetCopy {
         Ok(all)
     }
 
-    /// Inserts entries read from upstream at ledger `read_at` outside
-    /// [`MainnetCopy::get_many`], such as the network settings read when the
-    /// fork starts.
-    pub fn insert_raw(&self, raw: &[RawEntry], read_at: u32) -> Result<()> {
+    /// Inserts entries as if upstream had returned them at ledger `read_at`.
+    #[cfg(test)]
+    fn insert_raw(&self, raw: &[RawEntry], read_at: u32) -> Result<()> {
         for e in raw {
             let (key, read) = decode(e)?;
             let slot = self.slot(&key, Some(read), read_at)?;
-            self.entries.write().unwrap().entry(key).or_insert(slot);
+            self.insert(key, slot);
         }
         Ok(())
     }
@@ -234,6 +308,12 @@ impl MainnetCopy {
             (None, Some(key)) => bail!("{} is not in the recorded state", describe_key(key)),
             (None, None) => return self.served(keys),
         };
+        if upstream.is_offline() {
+            for key in missing {
+                self.not_in_cache(key);
+            }
+            return self.served(keys);
+        }
         for chunk in missing.chunks(MAX_KEYS_PER_CALL) {
             let encoded = chunk
                 .iter()
@@ -259,14 +339,30 @@ impl MainnetCopy {
                 // The first value seen wins: another reader may have fetched
                 // the same key meanwhile, and the copy must not change under
                 // a running simulation.
-                self.entries
-                    .write()
-                    .unwrap()
-                    .entry((*key).clone())
-                    .or_insert(slot);
+                self.insert((*key).clone(), slot);
             }
         }
         self.served(keys)
+    }
+
+    /// Serves `key` as absent, unverified. That is right for anything made on
+    /// this Twin, such as a new account's balance in a token, and wrong for
+    /// whatever the network has but nobody read while the cache was filled.
+    fn not_in_cache(&self, key: &LedgerKey) {
+        tracing::warn!(
+            "not in the cache, so served as absent: {}",
+            describe_key(key)
+        );
+        self.not_cached.fetch_add(1, Ordering::Relaxed);
+        let slot = Slot {
+            served: Served {
+                entry: None,
+                mark: Mark::Unverified,
+            },
+            read_at: self.fork_ledger(),
+            settled: true,
+        };
+        self.insert(key.clone(), slot);
     }
 
     /// Keys already in the copy.
@@ -334,6 +430,7 @@ impl MainnetCopy {
                 };
             }
             self.entries.write().unwrap().insert((*key).clone(), slot);
+            self.revision.fetch_add(1, Ordering::Release);
         }
         Ok(())
     }
@@ -455,6 +552,14 @@ impl View {
             let fetched = self.copy.get_many(&misses)?;
             if self.strict {
                 if let Some(i) = fetched.iter().position(|s| s.mark == Mark::Unverified) {
+                    if self.copy.is_offline() {
+                        bail!(
+                            "the cache does not prove what {} held at the fork ledger {}, and \
+                             --strict refuses it",
+                            describe_key(&misses[i]),
+                            self.copy.fork_ledger()
+                        );
+                    }
                     bail!(
                         "Twin cannot prove what {} held at the fork ledger {} (mainnet has \
                          changed it since, or it is temporary and may have expired since, or Twin \

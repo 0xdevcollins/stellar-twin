@@ -863,7 +863,7 @@ impl Twin {
             close_meta: Arc::new(meta.to_xdr_base64(XDR_LIMITS)?),
             txs: Vec::new(),
         };
-        let state = LedgerState::of(&ledger)?;
+        let state = LedgerState::of(&ledger, &latest)?;
         self.chain.write().unwrap().push(ledger, Vec::new());
         *self.ledger.write().unwrap() = state.clone();
         self.log(Event::Close {
