@@ -4,6 +4,9 @@ A writable copy of Stellar mainnet that speaks the standard Stellar RPC. Try a
 change on the real contracts, pools and balances before you send it to mainnet,
 and see how far you can trust each result.
 
+**Try it in your browser: [what if XLM fell 60%?](https://0xdevcollins.github.io/stellar-twin/)**
+Twin's engine runs in the page, on a recorded copy of mainnet.
+
 `twin fork mainnet` starts a local server that answers the same JSON-RPC as
 any Stellar RPC node. Point the Stellar CLI, the JS SDK or your own tests at
 it, and they run against real mainnet contracts, tokens and balances on your
@@ -56,7 +59,7 @@ Twin helps with these checks. It is not an audit.
 | It works: a price crash, a liquidation, its trace and an undo, in one command | `make demo` |
 | You can see how sure it is: every entry carries a mark, and someone else can repeat a rehearsal | `twin_info` at the end of the demo, then `make verify` |
 | It is useful: it runs checks that SDF's security standards ask for | The table above |
-| It finds real risk: one account owes 99.3% of Blend's main pool, and a 60% fall in XLM lets anyone liquidate it and 46 other loans, of 95 | `make page`, then `make test-web`, which counts all 95 again |
+| It finds real risk: one account owes 99.3% of Blend's main pool, and a 60% fall in XLM lets anyone liquidate it and 46 other loans, of 95 | [The web page](https://0xdevcollins.github.io/stellar-twin/), and `make test-web`, which counts all 95 again |
 | It behaves like mainnet for the operations it applies | `make test`, then `twin conformance --count 50` and the [full report](conformance/2026-12-15.json) |
 
 ## What works
@@ -106,7 +109,7 @@ today:
   as WebAssembly into `target/web-engine/`, about 1.4 MB with gzip. Each visitor
   gets a private, offline copy of a recorded fork, which answers the same
   JSON-RPC methods with the same code.
-- A web page built on that engine (`make page`): drop the price of XLM on a copy
+- [A web page](https://0xdevcollins.github.io/stellar-twin/) built on that engine: drop the price of XLM on a copy
   of mainnet and liquidate the largest loan in Blend's main pool, in the browser
   (see "The web page").
 - Random dev accounts for each install, funded when Twin forks.
@@ -179,11 +182,13 @@ transactions exist only on your Twin, so the links do not resolve.
 
 ### The web page
 
+It is at https://0xdevcollins.github.io/stellar-twin/. To build it yourself:
+
 ```bash
 make page
 ```
 
-builds a page in `target/page/` and serves it at http://127.0.0.1:8080. Twin's
+builds the page in `target/page/` and serves it at http://127.0.0.1:8080. Twin's
 engine runs inside the page, on a fork of mainnet recorded on 28 December 2026
 at ledger 66,233,419. Drag the price of XLM down and the page posts the lower
 price through the oracle's own contract, asks Blend about the loan again and,
@@ -194,8 +199,8 @@ update.
 The page is static files with no server behind them. It takes no keys and sends
 nothing to Stellar, and each visitor has a copy of their own. If the engine
 cannot start in a browser, the page says so and shows a saved run of the same
-steps, marked "Recording". It needs what `scripts/build-wasm.sh` needs, Rust
-with the `wasm32-unknown-unknown` target, and Node 22.12 or later.
+steps, marked "Recording". Building it needs what `scripts/build-wasm.sh` needs,
+Rust with the `wasm32-unknown-unknown` target, and Node 22.12 or later.
 
 ### Install
 
@@ -685,7 +690,8 @@ demo/                   the recorded fork that make demo runs on
 examples/counter        a small contract for make deploy-demo
 scripts/                the demos, the installer, and checks against mainnet
 Makefile, Dockerfile    the commands above, and the images
-.github/workflows       runs the tests, and builds the downloads for each release
+.github/workflows       runs the tests, publishes the web page, and builds the
+                        downloads for each release
 ```
 
 Run the tests with `cargo test`, here and in `contracts/receipts`. They need no
