@@ -183,9 +183,12 @@ handle.addEventListener("pointerdown", (down) => {
   if (down.button !== 0) return;
   handle.setPointerCapture(down.pointerId);
   const { top, height } = handle.getBoundingClientRect();
-  const grip = down.clientY - (top + height / 2);
-  handle.onpointermove = ({ clientY }) => {
-    const fall = Math.round(fallAt(clientY - grip));
+  const from = fallAt(top + height / 2);
+  const step = (track.offsetHeight - height) / MOST;
+  // Measured from where the drag began: on a phone, the track moves when the
+  // text above it gets longer or shorter.
+  handle.onpointermove = ({ pageY }) => {
+    const fall = Math.max(0, Math.min(MOST, Math.round(from + (pageY - down.pageY) / step)));
     if (fall !== wanted) fallTo(fall, { jump: true });
   };
 });
@@ -194,6 +197,9 @@ for (const end of ["pointerup", "pointercancel"]) {
     handle.onpointermove = null;
   });
 }
+// Safari on iPhone ignores the first tap after a drag, unless the page listens
+// for touches.
+addEventListener("touchstart", () => {}, { passive: true });
 
 handle.addEventListener("keydown", (event) => {
   const steps = { ArrowDown: 1, ArrowLeft: 1, ArrowUp: -1, ArrowRight: -1, PageDown: 10, PageUp: -10 };
