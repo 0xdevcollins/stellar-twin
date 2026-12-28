@@ -12,15 +12,15 @@ every entry says how sure Twin is that it matches mainnet at the fork ledger.
 make demo
 ```
 
-runs a price crash and a real Blend liquidation on a recorded fork of mainnet,
-without a connection to mainnet (see "How to run").
+runs a price crash and a Blend liquidation on real mainnet state, recorded on
+15 December 2026, without a connection to mainnet (see "How to run").
 
 ## Who it is for
 
 Teams that build Soroban contracts or integrations that touch mainnet
 protocols, and want to try a change against real state before they ship:
 rehearse a contract upgrade, test an integration against live pools and
-tokens, or reproduce a bug at a known ledger.
+tokens, or go back to a fork you saved earlier.
 
 ## What works
 
@@ -81,7 +81,7 @@ The demo, in one command:
 make demo
 ```
 
-It needs Rust 1.84 or later, the Stellar CLI (tested with 30.0.1) and python3.
+It needs Rust 1.91 or later, the Stellar CLI (tested with 30.0.1) and python3.
 Cargo downloads Twin's dependencies the first time; after that nothing needs a
 network. With Docker instead of those three, run `make docker-demo`: it builds
 an image, then runs the demo in a container that has no network at all. If you
@@ -106,7 +106,7 @@ The demo runs on a fork of mainnet recorded in `demo/mainnet.json.gz`:
 http://127.0.0.1:8000/trace and look through it in a browser.
 
 `make demo-live` runs the same steps on a new fork, at mainnet's latest ledger.
-It takes about 25 seconds and needs internet access to
+It takes under two minutes and needs internet access to
 `mainnet.sorobanrpc.com`. The borrowers are ones that borrowed in the week
 before 15 December 2026. Their positions come from the fork, so the numbers
 change as they do on mainnet.
@@ -149,7 +149,7 @@ against the release's checksums, and puts it in `~/.local/bin`. Set
 certificate, so a Mac blocks one that you download with a browser; the script's
 runs.
 
-Or build it, with Rust 1.84 or later. Then type `./target/release/twin` in place
+Or build it, with Rust 1.91 or later. Then type `./target/release/twin` in place
 of `twin`:
 
 ```bash
@@ -276,10 +276,22 @@ impersonated needs no signature from that account. For example, acting as
 Circle's USDC issuer to send 100 USDC to `carol`:
 
 ```bash
+ISSUER=GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN
+twin_rpc() {
+  curl -s http://127.0.0.1:8000 -H 'content-type: application/json' \
+    -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$1\",\"params\":$2}"
+}
+
+stellar keys generate carol
+stellar keys fund carol --network twin
+
+# Act as the issuer, and give carol a USDC trust line with nothing in it.
+twin_rpc twin_impersonate "{\"address\":\"$ISSUER\"}"
+twin_rpc twin_setBalance "{\"address\":\"$(stellar keys address carol)\",\"asset\":\"USDC:$ISSUER\",\"amount\":\"0\"}"
+
 stellar tx new payment --network twin --build-only \
-  --source-account GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN \
-  --destination carol --amount 1000000000 \
-  --asset USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN \
+  --source-account $ISSUER --destination carol \
+  --amount 1000000000 --asset USDC:$ISSUER \
   | stellar tx send --network twin
 ```
 
@@ -438,12 +450,13 @@ What this does and does not say:
   expose them or their order depends on stellar-core's internal state: the
   order of an operation's changes to different entries, and the ledger a TTL
   was last modified in before the transaction.
-- A match is not automatic. In a run of 400 transactions, starting from a wrong
-  close time or a fee payer's balance off by one stroop broke every match, and
-  contract amounts off by one broke 9.
-- The rate says nothing about two inputs: a wrong random seed, or a wrong size
-  of mainnet's live state (which sets rent fees), broke none of the 400. Twin
-  takes both from mainnet's records.
+- Diagnostic events, which carry the CPU and memory counts, are not compared
+  either. In a separate check of 75 contract calls, memory matched in all 75.
+  Twin's CPU count was higher than mainnet's in 61 and equal in the rest: the
+  median difference was 0.16% and the largest 0.49%. Fees were not affected.
+- The rate says nothing about two inputs, the random seed and the size of
+  mainnet's live state (which sets rent fees). Twin takes both from mainnet's
+  records.
 - If mainnet's records no longer say what a transaction read, such as a
   temporary entry that has expired since, it is skipped and counted.
 
@@ -562,7 +575,8 @@ upgraded, and a receipt cannot be changed.
   only known difference when enforcing is that it can shorten diagnostic
   events.
 - `invoke_time_nsecs` in the `core_metrics` diagnostic events is Twin's own
-  timing.
+  timing. The CPU count there can be up to about 0.5% higher than mainnet's, and
+  some of the read and write counters differ (see "Conformance").
 - `getVersionInfo` names Twin and reports no captive core, since there is none.
 - Stellar RPC seeds the host's random number generator at random for each
   simulation; Twin derives the seed from the transaction and the ledger, so

@@ -8,7 +8,7 @@ Notes for anyone, human or agent, working in this repository.
 make demo
 ```
 
-Needs Rust, the Stellar CLI and python3. It runs on the fork of mainnet
+Needs Rust 1.91 or later, the Stellar CLI and python3. It runs on the fork of mainnet
 recorded in `demo/mainnet.json.gz`, so once Cargo has Twin's dependencies it
 needs no network, and it exits with 0 only if every step worked. Set the port
 with `make demo TWIN_PORT=8010` if 8000 is taken. The script uses a temporary
@@ -16,7 +16,7 @@ Stellar CLI config and stops Twin when it exits. `make docker-demo` needs only
 Docker.
 
 It shows a whale, a 40% XLM price drop through the oracle's impersonated admin,
-and a real Blend position liquidated, traced and reverted
+and a Blend borrower's position liquidated, traced and reverted
 (`scripts/price-drop.sh`, with the steps in `scripts/price_drop.py`).
 `make demo-live` runs the same on a new fork, which needs internet access to
 `mainnet.sorobanrpc.com`.

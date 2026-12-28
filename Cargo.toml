@@ -6,7 +6,7 @@ members = ["crates/twin-core", "crates/twin-rpc", "crates/twin-cli"]
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
-rust-version = "1.84"
+rust-version = "1.89"
 
 [workspace.dependencies]
 soroban-env-host = { version = "=30.0.1", features = ["recording_mode"] }

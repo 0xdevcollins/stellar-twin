@@ -4,7 +4,7 @@
 
 .PHONY: demo demo-live docker-demo deploy-demo verify record-demo test check
 
-# A price drop and a real Blend liquidation, on the recorded fork of mainnet
+# A price drop and a Blend liquidation, on the recorded fork of mainnet
 # in demo/. Needs no connection to mainnet.
 demo:
 	TWIN_CACHE=demo/mainnet.json.gz TWIN_OFFLINE=1 ./scripts/price-drop.sh
