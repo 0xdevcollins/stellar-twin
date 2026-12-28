@@ -13,6 +13,7 @@ use super::working::{changes, ttl_entry, ttl_key, Working};
 use crate::chain::sha256;
 use crate::impersonate::Impersonation;
 use crate::network::Settings;
+use crate::platform::Instant;
 use crate::state::StoredEntry;
 use crate::trace::Recorder;
 use crate::XDR_LIMITS;
@@ -30,7 +31,6 @@ use soroban_env_host::xdr::{
 };
 use soroban_env_host::LedgerInfo;
 use std::collections::{HashMap, HashSet};
-use std::time::Instant;
 
 /// What an operation needs besides the state.
 pub struct OpContext<'a> {
