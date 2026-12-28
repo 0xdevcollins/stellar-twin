@@ -101,6 +101,10 @@ today:
   fee breakdown. Open `/trace` on a running Twin to browse them.
 - `--cache <file>` keeps a fork in a file, to continue it later or share it,
   and `--offline` runs from that file alone.
+- Twin's engine also runs inside a web page. `./scripts/build-wasm.sh` builds it
+  as WebAssembly into `target/web-engine/`, about 1.4 MB with gzip. Each visitor
+  gets a private, offline copy of a recorded fork, which answers the same
+  JSON-RPC methods with the same code.
 - Random dev accounts for each install, funded when Twin forks.
 - `js/`: a typed client for the `twin_*` methods and a test fixture that
   starts a Twin, tested with the unmodified Stellar JS SDK 17.4.0.
@@ -624,6 +628,8 @@ upgraded, and a receipt cannot be changed.
   even if it existed at the fork and was deleted afterwards, and a longer time
   to live is not seen as a change.
 - Twin does not cap a simulation's reads or memory the way Stellar RPC does.
+- In a web page Twin is always offline and has no address, so no friendbot. If
+  its engine panics, that copy stops, where the server returns an error.
 
 ## What Twin focuses on
 
@@ -646,6 +652,7 @@ crates/twin-core        state layers, ledger follower, simulation, applying
                         transactions (apply/), conformance, bundles
 crates/twin-rpc         JSON-RPC server
 crates/twin-cli         the twin binary: fork, conformance, receipt, verify
+crates/twin-wasm        the engine for web pages, and the JavaScript that loads it
 contracts/receipts      the receipts contract
 js/                     TypeScript client and test fixture
 conformance/            full reports of published conformance runs
@@ -658,7 +665,9 @@ Makefile, Dockerfile    the commands above, and the images
 ```
 
 Run the tests with `cargo test`, here and in `contracts/receipts`. They need no
-network. `js/README.md` says how to run the JS tests, which do.
+network. `make test-web` builds the engine for web pages and checks that it gives
+the demo's numbers. `js/README.md` says how to run the other JS tests, which need
+mainnet.
 
 ## On-chain
 
