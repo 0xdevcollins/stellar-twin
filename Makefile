@@ -2,7 +2,7 @@
 # 8000 is taken: make demo TWIN_PORT=8010
 # Set PAUSE=1 to stop before the revert and open the trace page.
 
-.PHONY: demo demo-live docker-demo deploy-demo verify record-demo test check
+.PHONY: demo demo-live docker-demo deploy-demo verify record-demo test test-web check
 
 # A price drop and a Blend liquidation, on the recorded fork of mainnet
 # in demo/. Needs no connection to mainnet.
@@ -34,6 +34,13 @@ record-demo:
 test:
 	cargo test
 	cd contracts/receipts && cargo test
+
+# Lint, build and test Twin's engine for web pages. Needs Node and
+# `rustup target add wasm32-unknown-unknown`.
+test-web:
+	cargo clippy --package stellar-twin-wasm --target wasm32-unknown-unknown -- -D warnings
+	npm --prefix js ci --no-audit --no-fund
+	npm --prefix js run test:web
 
 check:
 	cargo fmt --all --check

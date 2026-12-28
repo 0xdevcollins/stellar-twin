@@ -50,8 +50,14 @@ tests, which need no network. `contracts/receipts` is its own workspace: run
 Twin that forks mainnet:
 `cd js && npm ci && TWIN_BIN=../target/release/twin npm test`.
 
-`.github/workflows/checks.yml` runs `make check`, `make test` and `make demo` on
-every push to GitHub.
+`make test-web` lints Twin's engine for web pages, builds it and tests it in Node
+against `make demo`'s numbers. It needs Node 22.12 or later, the
+`wasm32-unknown-unknown` target, and network access only for `npm ci`. If the
+demo's numbers change, change them in `js/test/web/engine.test.mjs` too. The
+plain `cargo` commands above skip that crate.
+
+`.github/workflows/checks.yml` runs `make check`, `make test`, `make test-web` and
+`make demo` on every push to GitHub.
 
 To check against mainnet, run Twin and then
 `scripts/compare-simulation.py --twin <url> --source <G...> "<CONTRACT> <fn> [args]"`
@@ -79,7 +85,9 @@ release, run `./scripts/package.sh <target>`.
   `follow.rs` reads the ledgers mainnet closes after the fork and keeps what
   changed entries held before. `conformance.rs` replays mainnet transactions.
   `bundle.rs` records and replays what a Twin did, and `receipt.rs` reads
-  receipts from the contract. `cache.rs` is the `--cache` file.
+  receipts from the contract. `cache.rs` is the `--cache` file. `platform.rs` is
+  what Twin needs from the machine (the time, random bytes, a deep stack), with
+  a version for web pages.
 - `crates/twin-core/src/apply`: applying a transaction. `validate.rs` holds
   stellar-core's checks in its order, `signatures.rs` its signature
   algorithm, `fees.rs` resource fees, `soroban.rs` the three Soroban
@@ -87,13 +95,18 @@ release, run `./scripts/package.sh <target>`.
   Payment, ChangeTrust; tests in `classic_tests.rs`), `realkeys.rs` the
   real-key guard, `modules.rs` the compiled-contract cache, `working.rs` the writes of the ledger being
   closed, and `mod.rs` the order of a ledger close.
-- `crates/twin-rpc`: the JSON-RPC server (axum); `history.rs` serves
+- `crates/twin-rpc`: the JSON-RPC methods (`lib.rs`) and the HTTP server that
+  serves them (`server.rs`, axum); `history.rs` serves
   getTransaction(s), getLedgers and getEvents, `fee_stats.rs` getFeeStats,
   `cheats.rs` the `twin_*` methods' parameters, `origins.rs` which web pages
   may call Twin, and `trace.html` the page at `/trace`.
 - `crates/twin-cli`: the `twin` binary; `dev_accounts.rs` makes and keeps
   the random dev account keys, `conformance.rs` and `receipt.rs` the commands
   of those names.
+- `crates/twin-wasm`: the engine for web pages, built by
+  `scripts/build-wasm.sh`. `js/twin-engine.mjs` there loads it, and
+  `js/price-drop.mjs` does the demo's steps on it. It is not a default member of
+  the workspace, so `cargo build` skips it.
 - `contracts/receipts`: the receipts contract, built like the example below.
   `receipt.rs` in twin-core decodes its storage, so change both together.
 - `js`: a typed client for the `twin_*` methods and a test fixture.
@@ -131,6 +144,8 @@ release, run `./scripts/package.sh <target>`.
   as text only, and it loads nothing from other sites.
 - Offline, what is not in the cache file is reported as absent, marked
   `unverified`, counted and warned about. Never serve it as certain.
+- `scripts/price_drop.py` and `crates/twin-wasm/js/price-drop.mjs` do the same
+  steps. Change both together.
 - Dev account keys are random for each install. Never add fixed or
   well-known keys.
 - Impersonation must never write Twin's signer into stored state.

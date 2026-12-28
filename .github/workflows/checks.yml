@@ -1,5 +1,6 @@
-# Runs the checks, the Rust tests and the offline demo on every push. None of
-# them needs mainnet. The JS tests do, so they are not here (see AGENTS.md).
+# Runs the checks, the Rust tests, the tests of the engine for web pages and the
+# offline demo on every push. None of them needs mainnet. The other JS tests do,
+# so they are not here (see AGENTS.md).
 name: Checks
 
 on:
@@ -29,6 +30,21 @@ jobs:
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,clippy
       - run: make check
       - run: make test
+
+  web:
+    name: The engine for web pages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy --target wasm32-unknown-unknown
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - run: make test-web
 
   demo:
     name: The demo, offline
