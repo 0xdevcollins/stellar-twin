@@ -1,0 +1,16 @@
+[package]
+name = "stellar-twin-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Twin's engine for a web page: a private copy of Stellar mainnet in the visitor's browser"
+
+[lib]
+crate-type = ["cdylib"]
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+stellar-twin-core = { path = "../twin-core" }
+stellar-twin-rpc = { path = "../twin-rpc" }
+anyhow.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
