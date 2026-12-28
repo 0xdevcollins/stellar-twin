@@ -266,7 +266,9 @@ def main():
     if not mask[xlm_index // 8] >> (xlm_index % 8) & 1:
         raise SystemExit("the oracle's latest round has no XLM price; run the demo again")
     old = prices[slot]
-    prices[slot] = old * (100 - DROP) // 100
+    # Rounded up: a price rounded down has dropped by more than DROP percent,
+    # and Blend's oracle gives no price after a drop of more than 60%.
+    prices[slot] = (old * (100 - DROP) + 99) // 100
     timestamp = last_ts + resolution
     print("  oracle admin %s (from Reflector's storage)" % short(admin))
     print("  twin_impersonate:", rpc("twin_impersonate", {"address": admin})["impersonating"])
