@@ -1,5 +1,5 @@
-# Runs the checks, the Rust tests, the tests of the engine for web pages and the
-# offline demo on every push. None of them needs mainnet. The other JS tests do,
+# Runs the checks, the Rust tests, the tests of the web page and its engine, and
+# the offline demo on every push. None of them needs mainnet. The other JS tests do,
 # so they are not here (see AGENTS.md).
 name: Checks
 
@@ -32,7 +32,7 @@ jobs:
       - run: make test
 
   web:
-    name: The engine for web pages
+    name: The web page and its engine
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
