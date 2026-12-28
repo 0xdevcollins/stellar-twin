@@ -197,6 +197,9 @@ for (const end of ["pointerup", "pointercancel"]) {
     handle.onpointermove = null;
   });
 }
+// Safari on iPhone ignores the first tap after a drag, unless the page listens
+// for touches.
+addEventListener("touchstart", () => {}, { passive: true });
 
 handle.addEventListener("keydown", (event) => {
   const steps = { ArrowDown: 1, ArrowLeft: 1, ArrowUp: -1, ArrowRight: -1, PageDown: 10, PageUp: -10 };
