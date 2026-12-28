@@ -21,12 +21,7 @@ const shown = (state) => {
 };
 
 test("the saved run is what the engine gives", async () => {
-  // Each run makes a new address for the visitor, and one call shows it.
-  const anyone = ({ visitor, ...run }) => {
-    const short = `${visitor.slice(0, 4)}…${visitor.slice(-4)}`;
-    return JSON.parse(JSON.stringify(run).replaceAll(short, "visitor"));
-  };
-  assert.deepEqual(anyone(await record()), anyone(recorded));
+  assert.deepEqual(await record(recorded.visitor), recorded);
 });
 
 test("a fall of 60% can be liquidated", () => {

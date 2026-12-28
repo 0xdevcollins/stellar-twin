@@ -14,10 +14,13 @@ export async function startTwin() {
   return (await loadEngine(wasm, { now: () => 0, warn() {} })).start(recording);
 }
 
-/** Every fall the handle can reach, and every liquidation Blend accepts. */
-export async function record() {
+/**
+ * Every fall the handle can reach, and every liquidation Blend accepts. The
+ * same `visitor` gives the same run; without one, it is a random address.
+ */
+export async function record(visitor) {
   const { Loan } = await import(new URL("loan.js", page));
-  const loan = await Loan.start(await startTwin(), sdk);
+  const loan = await Loan.start(await startTwin(), sdk, visitor);
   const falls = [];
   const liquidations = {};
   for (let percent = 0; percent <= 70; percent++) {
