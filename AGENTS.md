@@ -51,7 +51,7 @@ Twin that forks mainnet:
 `cd js && npm ci && TWIN_BIN=../target/release/twin npm test`.
 
 `make test-web` lints Twin's engine for web pages, builds it and tests it in Node
-against `make demo`'s numbers. It needs Node 22.12 or later, the
+against `make demo`'s numbers, then builds and tests the web page. It needs Node 22.12 or later, the
 `wasm32-unknown-unknown` target, and network access only for `npm ci`. If the
 demo's numbers change, change them in `js/test/web/engine.test.mjs` too. The
 plain `cargo` commands above skip that crate.
@@ -107,6 +107,16 @@ release, run `./scripts/package.sh <target>`.
   `scripts/build-wasm.sh`. `js/twin-engine.mjs` there loads it, and
   `js/price-drop.mjs` does the demo's steps on it. It is not a default member of
   the workspace, so `cargo build` skips it.
+- `web`: the web page, plain HTML, CSS and JavaScript, which
+  `scripts/build-page.sh` puts in `target/page/` with the engine, the Stellar JS
+  SDK and the fonts. `page.js` is what the visitor does and sees, `story.js` the
+  words and numbers for each state, `twin.js` and `twin-worker.js` run the
+  engine off the page's thread, and `loan.js` does the steps on it.
+  `mainnet.json.gz` is a fork from 28 December 2026 that holds every open loan in
+  Blend's v2 pools (`test/loans.json` lists them), made with `twin fork mainnet
+  --cache`. `recorded.json` is the saved run for browsers that cannot run the
+  engine. If the steps or the engine's numbers change, make it again with
+  `npm --prefix web run record`, never by hand.
 - `contracts/receipts`: the receipts contract, built like the example below.
   `receipt.rs` in twin-core decodes its storage, so change both together.
 - `js`: a typed client for the `twin_*` methods and a test fixture.
@@ -140,6 +150,10 @@ release, run `./scripts/package.sh <target>`.
   receipts: they cannot be changed.
 - Twin listens on localhost by default and refuses web pages from other sites.
   Keep it that way: the `twin_*` methods have no authentication.
+- The web page loads nothing from other sites, asks for no key and works without
+  a server; its Content-Security-Policy says so. What the engine did not just
+  work out is marked "Recording". The numbers of its first view and of its chart
+  are plain text in `index.html`, so `web/test` checks them against the engine.
 - `trace.html` shows values that contracts chose, so it puts them on the page
   as text only, and it loads nothing from other sites.
 - Offline, what is not in the cache file is reported as absent, marked
