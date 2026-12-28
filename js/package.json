@@ -21,7 +21,9 @@
     "build": "tsc -p tsconfig.build.json",
     "prepack": "npm run build",
     "typecheck": "tsc --noEmit",
-    "test": "node --experimental-strip-types --test --test-concurrency=1 \"test/*.test.ts\""
+    "test": "node --experimental-strip-types --test --test-concurrency=1 \"test/*.test.ts\"",
+    "pretest:web": "../scripts/build-wasm.sh",
+    "test:web": "node --test \"test/web/*.test.mjs\""
   },
   "peerDependencies": {
     "@stellar/stellar-sdk": "17.4.0"
