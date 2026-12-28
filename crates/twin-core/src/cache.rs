@@ -16,7 +16,7 @@ use flate2::{read::GzDecoder, write::GzEncoder, Compression};
 use serde::{Deserialize, Serialize};
 use soroban_env_host::xdr::{LedgerEntry, LedgerKey, ReadXdr, WriteXdr};
 use std::fs::File;
-use std::io::{BufReader, BufWriter, ErrorKind, Write};
+use std::io::{BufReader, BufWriter, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -66,12 +66,16 @@ pub fn load(path: &Path) -> Result<Option<Loaded>> {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).with_context(|| format!("opening {}", path.display())),
     };
-    let saved: Saved = serde_json::from_reader(BufReader::new(GzDecoder::new(file)))
-        .with_context(|| format!("{} is not a Twin cache", path.display()))?;
+    read(file, &path.display().to_string()).map(Some)
+}
+
+/// Reads a fork from a cache file's contents. `name` is what errors call it.
+pub fn read(source: impl Read, name: &str) -> Result<Loaded> {
+    let saved: Saved = serde_json::from_reader(BufReader::new(GzDecoder::new(source)))
+        .with_context(|| format!("{name} is not a Twin cache"))?;
     if saved.format != FORMAT {
         bail!(
-            "{} has format {}, and this Twin reads format {FORMAT}; delete it to start a new one",
-            path.display(),
+            "{name} has format {}, and this Twin reads format {FORMAT}; delete it to start a new one",
             saved.format
         );
     }
@@ -80,12 +84,12 @@ pub fn load(path: &Path) -> Result<Option<Loaded>> {
         .iter()
         .map(SavedEntry::decode)
         .collect::<Result<_>>()
-        .with_context(|| format!("reading {}", path.display()))?;
-    Ok(Some(Loaded {
+        .with_context(|| format!("reading {name}"))?;
+    Ok(Loaded {
         network_passphrase: saved.network_passphrase,
         fork: saved.fork,
         entries,
-    }))
+    })
 }
 
 impl SavedEntry {

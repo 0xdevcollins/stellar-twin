@@ -173,6 +173,18 @@ impl Twin {
             ),
             None => Start::new(&config)?,
         };
+        Self::begin(config, start)
+    }
+
+    /// Continues the fork in `file`, the bytes of a cache file, where there is
+    /// no disk to read one from: in a web page.
+    pub fn from_cache(config: TwinConfig, file: &[u8]) -> Result<Self> {
+        let loaded = cache::read(file, "this file")?;
+        let start = Start::resume(&config, loaded)?;
+        Self::begin(config, start)
+    }
+
+    fn begin(config: TwinConfig, start: Start) -> Result<Self> {
         let Start {
             upstream,
             passphrase,
