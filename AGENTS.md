@@ -50,6 +50,9 @@ tests, which need no network. `contracts/receipts` is its own workspace: run
 Twin that forks mainnet:
 `cd js && npm ci && TWIN_BIN=../target/release/twin npm test`.
 
+`.github/workflows/checks.yml` runs `make check`, `make test` and `make demo` on
+every push to GitHub.
+
 To check against mainnet, run Twin and then
 `scripts/compare-simulation.py --twin <url> --source <G...> "<CONTRACT> <fn> [args]"`
 for simulation, or `scripts/check-recovery.py --twin <url>` right after the

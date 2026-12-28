@@ -654,7 +654,7 @@ demo/                   the recorded fork that make demo runs on
 examples/counter        a small contract for make deploy-demo
 scripts/                the demos, the installer, and checks against mainnet
 Makefile, Dockerfile    the commands above, and the images
-.github/workflows       builds the downloads for each release
+.github/workflows       runs the tests, and builds the downloads for each release
 ```
 
 Run the tests with `cargo test`, here and in `contracts/receipts`. They need no
