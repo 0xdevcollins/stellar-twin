@@ -1,0 +1,842 @@
+/* The design is in Figma. White is mainnet, and orange is the visitor's copy. */
+
+@font-face {
+  font-family: Fredoka;
+  src: url("fonts/fredoka.woff2") format("woff2");
+  font-weight: 300 700;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Martian Mono";
+  src: url("fonts/martian-mono.woff2") format("woff2");
+  font-weight: 100 800;
+  font-display: swap;
+}
+/* The part of the font with the arrow of the calls. */
+@font-face {
+  font-family: "Martian Mono";
+  src: url("fonts/martian-mono-extra.woff2") format("woff2");
+  font-weight: 100 800;
+  font-display: swap;
+  unicode-range: U+2190, U+2192;
+}
+
+:root {
+  color-scheme: dark;
+  --ground: #161514;
+  --mainnet: #fff;
+  --your-copy: #ff6a1a;
+  --soft: #bdb9b4;
+  --raised: #24211f;
+  --hairline: #ffffff29;
+
+  --gutter: max(20px, (100vw - 640px) / 2);
+  --title: 600 38px/42px Fredoka, system-ui, sans-serif;
+  --heading: 600 32px/36px Fredoka, system-ui, sans-serif;
+  --number: 600 28px/32px Fredoka, system-ui, sans-serif;
+  --button: 600 20px/24px Fredoka, system-ui, sans-serif;
+  --lead: 400 17px/24px Fredoka, system-ui, sans-serif;
+  --body: 400 17px/24px Fredoka, system-ui, sans-serif;
+  --label: 500 18px/24px Fredoka, system-ui, sans-serif;
+  --small-label: 500 15px/21px Fredoka, system-ui, sans-serif;
+  --small: 400 15px/21px Fredoka, system-ui, sans-serif;
+  --note: var(--small);
+  --code: 400 13px/24px "Martian Mono", ui-monospace, monospace;
+}
+
+*,
+::before,
+::after {
+  box-sizing: border-box;
+}
+[hidden] {
+  display: none !important;
+}
+html {
+  scroll-behavior: smooth;
+  -webkit-text-size-adjust: 100%;
+}
+body {
+  margin: 0;
+  background: var(--ground);
+  color: var(--mainnet);
+  font: var(--body);
+  -webkit-font-smoothing: antialiased;
+}
+h1, h2, h3, p, dl, dd, ol, table {
+  margin: 0;
+  padding: 0;
+}
+ol {
+  list-style: none;
+}
+button {
+  margin: 0;
+  border: 0;
+  color: inherit;
+  cursor: pointer;
+}
+:focus-visible {
+  outline: 3px solid var(--mainnet);
+  outline-offset: 3px;
+}
+h2 {
+  max-width: 760px;
+  font: var(--heading);
+  letter-spacing: -0.005em;
+}
+.narrow {
+  display: inline;
+}
+.wide {
+  display: none;
+}
+.hidden {
+  position: absolute;
+  overflow: hidden;
+  width: 1px;
+  height: 1px;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* ---- Top ---- */
+
+header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 64px;
+  padding: 0 var(--gutter);
+}
+header img,
+footer img {
+  display: block;
+}
+nav {
+  display: flex;
+  gap: 20px;
+}
+nav a {
+  align-items: center;
+  min-height: 44px;
+  color: inherit;
+  font: var(--label);
+  text-decoration: none;
+}
+nav a:not(.wide) {
+  display: flex;
+}
+nav a:hover {
+  text-decoration: underline;
+  text-underline-offset: 6px;
+}
+
+/* ---- The loan ---- */
+
+.demo {
+  display: grid;
+  gap: 24px;
+  padding: 8px var(--gutter) 40px;
+}
+.notice {
+  padding: 14px 20px;
+  border-radius: 24px;
+  background: #ffffff17;
+  color: var(--soft);
+  font: var(--small);
+}
+.notice b {
+  display: block;
+  margin-bottom: 2px;
+  color: var(--mainnet);
+  font: var(--small-label);
+}
+.stage {
+  display: grid;
+  grid-template: "answer" "drop" "actions" "stops" / minmax(0, 1fr);
+  gap: 24px;
+}
+.answer {
+  grid-area: answer;
+}
+h1 {
+  font: var(--title);
+  letter-spacing: -0.005em;
+  text-wrap: balance;
+  white-space: pre-line;
+}
+#lead {
+  max-width: 540px;
+  margin-top: 12px;
+  color: var(--soft);
+  font: var(--lead);
+}
+
+.actions {
+  display: flex;
+  grid-area: actions;
+  gap: 12px;
+}
+.button {
+  position: relative;
+  overflow: hidden;
+  min-width: 100px;
+  height: 56px;
+  padding: 0 24px;
+  border-radius: 99px;
+  background: var(--your-copy);
+  color: var(--ground);
+  font: var(--button);
+  white-space: nowrap;
+}
+.button span {
+  position: relative;
+}
+#main-button {
+  flex: 1;
+}
+.button.quiet {
+  border: 2px solid var(--mainnet);
+  background: none;
+  color: var(--mainnet);
+}
+.button.loading {
+  background: var(--raised);
+  color: var(--mainnet);
+  cursor: progress;
+}
+.button.loading::before {
+  position: absolute;
+  inset: 0;
+  background: var(--your-copy);
+  content: "";
+  opacity: 0.55;
+  transform: scaleX(var(--loaded, 0));
+  transform-origin: left;
+  transition: transform 0.2s;
+}
+@media (hover: hover) {
+  .button:not(.loading):hover {
+    background: #ff8543;
+  }
+  .button.quiet:hover {
+    background: var(--raised);
+  }
+  .stops button[aria-pressed="false"]:hover {
+    border-color: var(--mainnet);
+  }
+}
+
+.stops {
+  grid-area: stops;
+}
+.stops p {
+  color: var(--soft);
+  font: var(--small-label);
+}
+.stops div {
+  display: flex;
+  gap: 8px;
+  margin-top: 12px;
+}
+.stops button {
+  flex: 1;
+  height: 48px;
+  padding: 0;
+  border: 2px solid var(--hairline);
+  border-radius: 99px;
+  background: none;
+  font: var(--label);
+}
+.stops button[aria-pressed="true"] {
+  border-color: var(--your-copy);
+  background: var(--your-copy);
+  color: var(--ground);
+}
+
+/* The price drop. A fall of 1% moves the handle by --step, and the middle of
+   the handle marks the price. The lines sit at the same scale. */
+.drop {
+  --size: 50px;
+  --step: calc((var(--height) - var(--size)) / 70);
+  --height: 350px;
+  --top: calc(var(--fall, 0) * var(--step));
+  --move: 0.6s cubic-bezier(0.45, 0, 0.35, 1);
+  position: relative;
+  display: grid;
+  grid-area: drop;
+  grid-template-columns: 1fr var(--size) 1fr;
+  height: var(--height);
+  font: var(--small-label);
+}
+.track {
+  position: relative;
+  grid-column: 2;
+  border-radius: 99px;
+  background: var(--raised);
+  cursor: pointer;
+}
+.no-price-zone,
+.fallen-so-far,
+.handle {
+  position: absolute;
+  inset: 0 0 auto;
+}
+.no-price-zone {
+  top: calc(60.5 * var(--step) + var(--size) / 2);
+  bottom: 0;
+  border: 2px dashed var(--hairline);
+  border-radius: 0 0 99px 99px;
+  background: var(--ground);
+}
+.fallen-so-far {
+  height: calc(var(--top) + var(--size));
+  border-radius: 99px;
+  background: var(--your-copy);
+  opacity: 0.5;
+  transition: height var(--move);
+}
+.handle {
+  height: var(--size);
+  border-radius: 99px;
+  background: var(--your-copy) url("img/icon-small.svg") center no-repeat;
+  cursor: grab;
+  touch-action: none;
+  transform: translateY(var(--top));
+  transition: transform var(--move);
+}
+.handle:active {
+  cursor: grabbing;
+}
+.jump * {
+  transition: none !important;
+}
+
+.mark {
+  --at: calc(var(--percent) * var(--step) + var(--size) / 2);
+  position: absolute;
+  left: calc(50% + var(--size) / 2);
+  right: 0;
+  padding-left: 16px;
+}
+.mark::before {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: var(--mainnet);
+  content: "";
+}
+.mark.mainnet {
+  --percent: 0;
+  top: calc(var(--at) + 7px);
+}
+.mark.mainnet::before {
+  top: -8.5px;
+  height: 3px;
+}
+.mark.liquidation {
+  --percent: 56.7;
+  bottom: calc(100% - var(--at) + 5px);
+}
+.mark.liquidation::before {
+  bottom: -6px;
+}
+.mark.no-price {
+  --percent: 60.5;
+  top: calc(var(--at) + 6px);
+  color: var(--soft);
+}
+.mark.no-price::before {
+  top: -8px;
+  background: url("img/line-small.svg") left repeat-x;
+}
+
+.hint,
+.copy {
+  position: absolute;
+  left: 0;
+  right: calc(50% + var(--size) / 2 + 12px);
+  text-align: right;
+}
+.hint {
+  top: 4px;
+  color: var(--soft);
+}
+.copy {
+  top: -12px;
+  color: var(--your-copy);
+  opacity: 0;
+  transform: translateY(max(12px, var(--top)));
+  transition: transform var(--move);
+}
+.copy b {
+  display: block;
+  font: var(--number);
+}
+.your-copy {
+  display: block;
+}
+#copy-price:empty + .your-copy {
+  visibility: hidden;
+}
+.fallen .hint {
+  opacity: 0;
+}
+.fallen .copy {
+  opacity: 1;
+}
+
+.facts {
+  display: grid;
+  gap: 16px;
+  padding-top: 8px;
+}
+.facts dt {
+  color: var(--soft);
+  font: var(--small-label);
+}
+.facts .value {
+  font: var(--number);
+}
+.facts .note {
+  color: var(--soft);
+  font: var(--note);
+}
+.changed .value {
+  color: var(--your-copy);
+}
+
+.calls {
+  padding-top: 24px;
+}
+.calls > div {
+  display: grid;
+  gap: 24px;
+  margin-top: 24px;
+}
+.calls h3 {
+  margin-bottom: 8px;
+  color: var(--your-copy);
+  font: var(--label);
+}
+.calls li {
+  padding-left: calc(var(--depth) * 2ch + 2ch);
+  font: var(--code);
+  letter-spacing: -0.02em;
+  text-indent: -2ch;
+}
+.calls .who,
+.calls .result {
+  display: inline-block;
+  text-indent: 0;
+}
+
+.source {
+  display: grid;
+  gap: 12px;
+  color: var(--soft);
+  font: var(--small);
+}
+
+/* ---- The rest of the page ---- */
+
+main > section:not(.demo) {
+  padding: 56px var(--gutter) 0;
+}
+.small {
+  max-width: 760px;
+  margin-top: 24px;
+  color: var(--soft);
+  font: var(--small);
+}
+
+.bars {
+  display: block;
+  margin-top: 24px;
+  font: var(--label);
+}
+.bars tbody {
+  display: grid;
+  gap: 16px;
+}
+.bars tr {
+  display: grid;
+  grid-template-columns: 52px 1fr 76px;
+  gap: 12px;
+  align-items: center;
+}
+.bars th,
+.bars td {
+  padding: 0;
+}
+.bars th {
+  font: inherit;
+  text-align: left;
+}
+.bars td {
+  grid-column: 3;
+  color: var(--your-copy);
+}
+.bars .n0 td {
+  color: inherit;
+}
+/* The bar: how many of the 95 loans. */
+.bars tbody tr::before {
+  grid-area: 1 / 2;
+  height: 24px;
+  border-radius: 99px;
+  background: var(--raised);
+  content: "";
+}
+.bars tbody tr::after {
+  grid-area: 1 / 2;
+  justify-self: start;
+  width: calc(var(--loans) / 95 * 100%);
+  height: 24px;
+  border-radius: 99px;
+  background: var(--your-copy);
+  content: "";
+}
+.n0 {
+  --loans: 0;
+}
+.n6 {
+  --loans: 6;
+}
+.n14 {
+  --loans: 14;
+}
+.n39 {
+  --loans: 39;
+}
+.n47 {
+  --loans: 47;
+}
+
+.loans {
+  display: block;
+  margin-top: 24px;
+  color: var(--soft);
+  font: var(--small);
+}
+.loans tbody,
+.loans tr {
+  display: block;
+}
+.loans thead {
+  position: absolute;
+  overflow: hidden;
+  width: 1px;
+  height: 1px;
+  clip-path: inset(50%);
+}
+.loans tbody tr {
+  padding: 16px 0;
+  border-top: 1px solid var(--hairline);
+}
+.loans td {
+  display: block;
+  margin-bottom: 4px;
+  padding: 0;
+  vertical-align: baseline;
+}
+.loans td:first-child {
+  color: var(--mainnet);
+  font: var(--label);
+}
+.loans td:nth-child(2)::before {
+  content: "Owes ";
+}
+.loans td:nth-child(3)::before {
+  content: "Backed by ";
+}
+.loans td:nth-child(n + 4) {
+  display: inline;
+  color: var(--your-copy);
+  font-weight: 500;
+}
+.loans td:nth-child(4)::before {
+  content: "Health ";
+}
+.loans td:nth-child(4)::after {
+  content: " on mainnet, ";
+}
+.loans td:nth-child(5)::after {
+  content: " on the copy. ";
+}
+.loans td:nth-child(6)::after {
+  content: ".";
+}
+
+.how p,
+.install p {
+  max-width: 760px;
+  margin-top: 16px;
+}
+.how p {
+  color: var(--soft);
+}
+main > .install:not(.demo) {
+  margin-top: 56px;
+  padding-bottom: 56px;
+  background: var(--your-copy);
+  color: var(--ground);
+}
+.command {
+  display: grid;
+  gap: 16px;
+  margin-top: 16px;
+  padding: 20px;
+  border-radius: 28px;
+  background: var(--ground);
+}
+.command code {
+  color: var(--mainnet);
+  font: var(--code);
+  letter-spacing: -0.02em;
+  word-break: break-all;
+}
+.command button {
+  min-height: 48px;
+  padding: 0 24px;
+  border-radius: 99px;
+  background: var(--your-copy);
+  color: var(--ground);
+  font: var(--button);
+}
+.install :focus-visible {
+  outline-color: var(--mainnet);
+}
+.install .label {
+  font: var(--label);
+}
+
+footer {
+  display: grid;
+  gap: 24px;
+  padding: 40px var(--gutter);
+  color: var(--soft);
+  font: var(--small);
+}
+
+/* ---- Wide screens ---- */
+
+@media (min-width: 1080px) {
+  :root {
+    --gutter: max(48px, (100vw - 1200px) / 2);
+    --title: 600 min(76px, 5.9vw) / 1.0527 Fredoka, system-ui, sans-serif;
+    --heading: 600 52px/56px Fredoka, system-ui, sans-serif;
+    --number: 600 46px/50px Fredoka, system-ui, sans-serif;
+    --button: 600 24px/28px Fredoka, system-ui, sans-serif;
+    --lead: 400 22px/32px Fredoka, system-ui, sans-serif;
+    --body: 400 19px/29px Fredoka, system-ui, sans-serif;
+    --small-label: var(--label);
+    --note: var(--body);
+  }
+  .narrow {
+    display: none;
+  }
+  .wide {
+    display: inline;
+  }
+  header {
+    height: 88px;
+  }
+  nav {
+    gap: 32px;
+  }
+  nav a.wide {
+    display: flex;
+  }
+
+  .demo {
+    gap: 48px;
+    padding: 16px var(--gutter) 64px;
+  }
+  .notice {
+    padding: 16px 28px;
+    border-radius: 28px;
+    font: 400 18px/24px Fredoka, system-ui, sans-serif;
+  }
+  .notice b {
+    display: inline;
+    margin: 0 8px 0 0;
+  }
+  .stage {
+    grid-template:
+      "answer drop"
+      "actions drop"
+      "stops drop" 1fr / 600fr 560fr;
+    gap: 0 40px;
+  }
+  h1 {
+    letter-spacing: -0.01em;
+  }
+  #lead {
+    margin-top: 24px;
+  }
+  .actions {
+    gap: 16px;
+    margin-top: 40px;
+  }
+  .button {
+    min-width: 200px;
+    height: 68px;
+    padding: 0 36px;
+  }
+  #main-button {
+    flex: none;
+  }
+  .stops {
+    align-self: end;
+  }
+  .stops div {
+    gap: 12px;
+  }
+  .stops button {
+    flex: 0 0 72px;
+  }
+
+  .drop {
+    --height: 628px;
+    --size: 68px;
+  }
+  .handle {
+    background-image: url("img/icon-large.svg");
+  }
+  .mark {
+    padding-left: 24px;
+  }
+  .mark.no-price::before {
+    background-image: url("img/line-large.svg");
+  }
+  .hint,
+  .copy {
+    right: calc(50% + var(--size) / 2 + 20px);
+  }
+  .hint {
+    top: 10px;
+  }
+  .copy {
+    top: -3px;
+    transform: translateY(max(3px, var(--top)));
+  }
+  .your-copy {
+    display: inline;
+  }
+
+  .facts {
+    grid-template-columns: repeat(3, 1fr);
+    gap: 24px;
+    padding: 0;
+  }
+  .facts dd {
+    margin-top: 2px;
+  }
+  .calls > div,
+  .source {
+    grid-template-columns: 1fr 1fr;
+    gap: 48px;
+  }
+  .calls > div {
+    margin-top: 32px;
+  }
+  .calls h3 {
+    margin-bottom: 12px;
+  }
+  .calls .who {
+    min-width: 4ch;
+    margin-right: 1ch;
+  }
+
+  main > section:not(.demo) {
+    padding-top: 96px;
+  }
+  .small,
+  .bars,
+  .loans {
+    margin-top: 32px;
+  }
+  .bars tbody {
+    gap: 12px;
+  }
+  .bars tr {
+    grid-template-columns: 64px 1fr 120px;
+    gap: 24px;
+  }
+  .bars tbody tr::before,
+  .bars tbody tr::after {
+    height: 32px;
+  }
+
+  .loans tbody {
+    color: var(--mainnet);
+    font: var(--label);
+  }
+  .loans thead {
+    position: static;
+    display: block;
+    width: auto;
+    height: auto;
+    clip-path: none;
+  }
+  .loans tr {
+    display: grid;
+    grid-template-columns: 170fr 260fr 250fr 170fr 170fr 180fr;
+  }
+  .loans tbody tr {
+    padding: 20px 0;
+  }
+  .loans th {
+    padding: 12px 0;
+    font: 500 15px/21px Fredoka, system-ui, sans-serif;
+    text-align: left;
+  }
+  .loans td {
+    margin: 0;
+  }
+  .loans td:nth-child(4) {
+    color: inherit;
+  }
+  .loans td:nth-child(n)::before,
+  .loans td:nth-child(n)::after {
+    content: none;
+  }
+
+  .how p,
+  .install p {
+    margin-top: 24px;
+  }
+  main > .install:not(.demo) {
+    margin-top: 96px;
+    padding-top: 88px;
+    padding-bottom: 88px;
+  }
+  .command {
+    grid-template-columns: 1fr auto;
+    align-items: center;
+    margin-top: 24px;
+    padding: 10px 10px 10px 32px;
+    border-radius: 99px;
+  }
+  .command button {
+    font: 600 20px/24px Fredoka, system-ui, sans-serif;
+  }
+  footer {
+    grid-template-columns: auto minmax(0, 620px);
+    justify-content: space-between;
+    padding: 56px var(--gutter);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  *,
+  ::before {
+    transition: none !important;
+  }
+}
