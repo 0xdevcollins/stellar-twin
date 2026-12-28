@@ -575,20 +575,19 @@ upgraded, and a receipt cannot be changed.
   to live is not seen as a change.
 - Twin does not cap a simulation's reads or memory the way Stellar RPC does.
 
-## Existing tools and how Twin differs
+## What Twin focuses on
 
-- [soroban-fork](https://github.com/lobotomoe/soroban-fork) also forks Soroban
-  state from a live network. When we checked on 14 December 2026, its latest
-  release (0.9.5) was built on soroban-env-host 25. Twin is a separate
-  codebase built during the hackathon; see soroban-fork's README for what it
-  supports.
-- `stellar snapshot create` (Stellar CLI) saves the ledger entries you name, at
-  a ledger you choose, into a file that soroban-sdk tests can load. It is exact
-  at that ledger and works offline, but it runs inside a Rust test rather than
-  as a server, and you choose up front what to include.
-- Twin runs as an RPC server, so any client that speaks Stellar RPC works
-  unchanged, runs the current protocol's host, copies state on demand, and
-  marks how exact each entry is.
+There are other ways to test against copied Stellar state. Twin's focus is
+results you can check:
+
+- It is a server that speaks standard Stellar RPC, so the clients you already
+  use work unchanged.
+- It runs mainnet's current protocol and copies state as you read it, so there
+  is nothing to list up front.
+- Every entry says how sure Twin is of it.
+- `twin conformance` measures how often Twin matches mainnet, and you can run
+  it yourself.
+- A receipt lets someone else repeat your rehearsal and compare the results.
 
 ## Layout
 
