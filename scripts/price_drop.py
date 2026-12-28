@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Twin demo: a whale, a 40% XLM price drop, and a real Blend liquidation.
+"""Twin demo: a whale, a 40% XLM price drop, and a Blend liquidation.
 
 Runs against a Twin forked from mainnet, now or earlier (a recorded fork);
 scripts/price-drop.sh starts one and calls this. Every step happens on the
@@ -229,6 +229,8 @@ def main():
     closed = time.gmtime(int(rpc("getLatestLedger")["closeTime"]))
     print("\nMainnet as it was at ledger %d, closed %s UTC."
           % (fork, time.strftime("%d %B %Y %H:%M", closed)))
+    print("Everything below happens on this Twin only. Its transaction hashes are"
+          " not on any public network.")
 
     accounts = json.load(open(os.path.join(TWIN_HOME, "dev-accounts.json")))
     whale = accounts[0]
@@ -264,7 +266,9 @@ def main():
     if not mask[xlm_index // 8] >> (xlm_index % 8) & 1:
         raise SystemExit("the oracle's latest round has no XLM price; run the demo again")
     old = prices[slot]
-    prices[slot] = old * (100 - DROP) // 100
+    # Rounded up: a price rounded down has dropped by more than DROP percent,
+    # and Blend's oracle gives no price after a drop of more than 60%.
+    prices[slot] = (old * (100 - DROP) + 99) // 100
     timestamp = last_ts + resolution
     print("  oracle admin %s (from Reflector's storage)" % short(admin))
     print("  twin_impersonate:", rpc("twin_impersonate", {"address": admin})["impersonating"])

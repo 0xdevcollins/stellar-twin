@@ -1,137 +1,67 @@
 //! Twin's JSON-RPC server: the standard Stellar RPC methods, a friendbot,
 //! and Twin's own twin_* methods.
+//!
+//! The methods are here, and `server.rs` serves them over HTTP. A web page
+//! has no server: there `twin-wasm` calls [`answer`] directly.
 
 mod cheats;
 mod fee_stats;
 mod history;
+#[cfg(not(target_family = "wasm"))]
 mod origins;
+#[cfg(not(target_family = "wasm"))]
+mod server;
 
 use anyhow::Result;
-use axum::extract::{Query, State};
-use axum::http::{header, HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
-use axum::{Json, Router};
-use base64::Engine;
+#[cfg(not(target_family = "wasm"))]
 pub use origins::Origins;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::net::SocketAddr;
+#[cfg(not(target_family = "wasm"))]
+pub use server::{router, serve};
 use std::sync::Arc;
 use stellar_twin_core::simulate::{simulate, SimulateParams};
 use stellar_twin_core::state::StoredEntry;
 use stellar_twin_core::xdr::{LedgerKey, ReadXdr, TransactionEnvelope, WriteXdr};
 use stellar_twin_core::XDR_LIMITS as DEFAULT_XDR_RW_LIMITS;
-use stellar_twin_core::{host_protocol, FriendbotOutcome, SendOutcome, Twin};
+use stellar_twin_core::{host_protocol, SendOutcome, Twin};
 
 /// Stellar RPC's limit on keys in one getLedgerEntries call.
 const MAX_LEDGER_ENTRY_KEYS: usize = 200;
 
-#[derive(Clone)]
-struct App {
-    twin: Arc<Twin>,
-}
-
-pub fn router(twin: Arc<Twin>, origins: Origins) -> Router {
-    Router::new()
-        .route("/", post(rpc).get(index))
-        .route("/trace", get(trace_page))
-        .route("/friendbot", get(friendbot).post(friendbot))
-        .route("/friendbot/", get(friendbot).post(friendbot))
-        .with_state(App { twin })
-        .layer(axum::middleware::from_fn_with_state(
-            origins,
-            origins::check,
-        ))
-}
-
-pub async fn serve(twin: Arc<Twin>, addr: SocketAddr, origins: Origins) -> Result<()> {
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, router(twin, origins))
-        .with_graceful_shutdown(stopped())
-        .await?;
-    Ok(())
-}
-
-/// Returns on Ctrl-C, or when asked to stop, as `kill` and `docker stop` do.
-async fn stopped() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{signal, SignalKind};
-        if let Ok(mut terminate) = signal(SignalKind::terminate()) {
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {}
-                _ = terminate.recv() => {}
-            }
-            return;
-        }
-    }
-    let _ = tokio::signal::ctrl_c().await;
-}
-
-async fn index(State(app): State<App>) -> Json<Value> {
-    Json(json!({
-        "twin": env!("CARGO_PKG_VERSION"),
-        "about": "A writable copy of a Stellar network. POST JSON-RPC here.",
-        "traces": "/trace",
-        "info": app.twin.info().unwrap_or_default(),
-    }))
-}
-
-/// The trace viewer: a page that reads this Twin's transactions over its own
-/// JSON-RPC. The policy lets it talk to nothing else.
-async fn trace_page() -> impl IntoResponse {
-    let policy = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; \
-                  connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
-    (
-        [
-            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
-            (header::CONTENT_SECURITY_POLICY, policy),
-            (header::CACHE_CONTROL, "no-cache"),
-        ],
-        include_str!("trace.html"),
-    )
-}
-
-async fn rpc(State(app): State<App>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
-    let host = host_of(&headers);
-    let request: Value = match serde_json::from_slice(&body) {
+/// Answers the body of one JSON-RPC message, a request or a batch. Returns
+/// `None` if there is nothing to answer. `host` is where clients reach this
+/// Twin, or None if it has no address.
+pub async fn answer(twin: &Arc<Twin>, host: Option<&str>, body: &[u8]) -> Option<Value> {
+    let request: Value = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(e) => {
-            return Json(error_reply(
+            return Some(error_reply(
                 Value::Null,
                 -32700,
                 &format!("parse error: {e}"),
             ))
-            .into_response()
         }
     };
     match request {
         Value::Array(batch) if batch.is_empty() => {
-            Json(error_reply(Value::Null, -32600, "empty batch")).into_response()
+            Some(error_reply(Value::Null, -32600, "empty batch"))
         }
         Value::Array(batch) => {
             let mut replies = Vec::with_capacity(batch.len());
             for one in batch {
-                if let Some(reply) = handle(&app, &host, one).await {
+                if let Some(reply) = handle(twin, host, one).await {
                     replies.push(reply);
                 }
             }
-            if replies.is_empty() {
-                StatusCode::NO_CONTENT.into_response()
-            } else {
-                Json(Value::Array(replies)).into_response()
-            }
+            (!replies.is_empty()).then_some(Value::Array(replies))
         }
-        one => match handle(&app, &host, one).await {
-            Some(reply) => Json(reply).into_response(),
-            None => StatusCode::NO_CONTENT.into_response(),
-        },
+        one => handle(twin, host, one).await,
     }
 }
 
 /// Answers one request. Returns `None` for a notification (no id).
-async fn handle(app: &App, host: &str, request: Value) -> Option<Value> {
+async fn handle(twin: &Arc<Twin>, host: Option<&str>, request: Value) -> Option<Value> {
     let Some(object) = request.as_object() else {
         return Some(error_reply(
             Value::Null,
@@ -148,7 +78,7 @@ async fn handle(app: &App, host: &str, request: Value) -> Option<Value> {
         ));
     };
     let params = normalize_params(object.get("params"));
-    let outcome = dispatch(app, host, method, params).await;
+    let outcome = dispatch(twin, host, method, params).await;
     let id = id?;
     Some(match outcome {
         Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
@@ -177,8 +107,13 @@ impl RpcError {
     }
 }
 
-async fn dispatch(app: &App, host: &str, method: &str, params: Value) -> Result<Value, RpcError> {
-    let twin = app.twin.clone();
+async fn dispatch(
+    twin: &Arc<Twin>,
+    host: Option<&str>,
+    method: &str,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let twin = twin.clone();
     match method {
         "getHealth" => {
             let latest = twin.ledger();
@@ -202,11 +137,16 @@ async fn dispatch(app: &App, host: &str, method: &str, params: Value) -> Result<
             ),
             "protocolVersion": twin.ledger().protocol_version,
         })),
-        "getNetwork" => Ok(json!({
-            "friendbotUrl": format!("http://{host}/friendbot"),
-            "passphrase": twin.passphrase(),
-            "protocolVersion": twin.ledger().protocol_version,
-        })),
+        "getNetwork" => {
+            let mut network = json!({
+                "passphrase": twin.passphrase(),
+                "protocolVersion": twin.ledger().protocol_version,
+            });
+            if let Some(host) = host {
+                network["friendbotUrl"] = json!(format!("http://{host}/friendbot"));
+            }
+            Ok(network)
+        }
         "getLatestLedger" => {
             let l = twin.ledger();
             Ok(json!({
@@ -403,56 +343,9 @@ fn entry_json(key: &LedgerKey, e: &StoredEntry) -> Result<Value> {
     Ok(v)
 }
 
-#[derive(Deserialize)]
-struct FriendbotQuery {
-    addr: Option<String>,
-}
-
-async fn friendbot(State(app): State<App>, Query(q): Query<FriendbotQuery>) -> Response {
-    let Some(addr) = q.addr else {
-        return problem(StatusCode::BAD_REQUEST, "missing ?addr= parameter");
-    };
-    let twin = app.twin.clone();
-    let address = addr.clone();
-    let outcome = tokio::task::spawn_blocking(move || twin.friendbot(&address)).await;
-    match outcome {
-        Ok(Ok(FriendbotOutcome::Funded(hash))) => {
-            let chain = app.twin.chain();
-            let Some(tx) = chain.tx(&hash) else {
-                return problem(StatusCode::INTERNAL_SERVER_ERROR, "transaction not found");
-            };
-            // Field names as Horizon's, which testnet's friendbot answers with.
-            let base64 = base64::engine::general_purpose::STANDARD;
-            Json(json!({
-                "successful": true,
-                "hash": hex::encode(hash),
-                "ledger": tx.ledger,
-                "envelope_xdr": base64.encode(&tx.envelope),
-                "result_xdr": base64.encode(&tx.result),
-                "result_meta_xdr": base64.encode(&tx.meta),
-            }))
-            .into_response()
-        }
-        // The wording matches testnet's friendbot, which the Stellar CLI
-        // treats as success.
-        Ok(Ok(FriendbotOutcome::AlreadyFunded)) => problem(
-            StatusCode::BAD_REQUEST,
-            "account already funded to starting balance",
-        ),
-        Ok(Err(e)) => problem(StatusCode::BAD_REQUEST, &format!("{e:#}")),
-        Err(e) => problem(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
-    }
-}
-
-fn problem(status: StatusCode, detail: &str) -> Response {
-    (
-        status,
-        [(header::CONTENT_TYPE, "application/json")],
-        json!({"status": status.as_u16(), "detail": detail}).to_string(),
-    )
-        .into_response()
-}
-
+/// Runs a call that may take long on a thread of its own, so that it holds up
+/// no other.
+#[cfg(not(target_family = "wasm"))]
 async fn blocking<F>(f: F) -> Result<Value, RpcError>
 where
     F: FnOnce() -> Result<Value, RpcError> + Send + 'static,
@@ -460,6 +353,15 @@ where
     tokio::task::spawn_blocking(f)
         .await
         .map_err(|e| RpcError::internal(format!("worker failed: {e}")))?
+}
+
+/// A web page has one thread, so the call runs on it.
+#[cfg(target_family = "wasm")]
+async fn blocking<F>(f: F) -> Result<Value, RpcError>
+where
+    F: FnOnce() -> Result<Value, RpcError>,
+{
+    f()
 }
 
 fn parse<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, RpcError> {
@@ -481,41 +383,58 @@ fn error_reply(id: Value, code: i64, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
-fn host_of(headers: &HeaderMap) -> String {
-    headers
-        .get(header::HOST)
-        .and_then(|h| h.to_str().ok())
-        .unwrap_or("127.0.0.1:8000")
-        .to_string()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use stellar_twin_core::state::SEQUENCE_OFFSET;
+    use stellar_twin_core::TwinConfig;
 
-    /// What the page shows comes from contracts, so it must never be read as
-    /// HTML, and the page must work without the internet.
+    async fn ask(twin: &Arc<Twin>, host: Option<&str>, body: Value) -> Option<Value> {
+        answer(twin, host, body.to_string().as_bytes()).await
+    }
+
     #[tokio::test]
-    async fn the_trace_page_is_self_contained_and_sets_only_text() {
-        let response = trace_page().await.into_response();
-        assert_eq!(response.status(), StatusCode::OK);
-        let policy = response.headers()[header::CONTENT_SECURITY_POLICY]
-            .to_str()
-            .unwrap();
-        assert!(policy.starts_with("default-src 'none'"), "{policy}");
+    async fn answers_messages_as_json_rpc_says() {
+        let recording = include_bytes!("../../../demo/mainnet.json.gz");
+        let config = TwinConfig {
+            upstream_url: String::new(),
+            strict: false,
+            allow_real_keys: false,
+            sequence_offset: SEQUENCE_OFFSET,
+            follow: false,
+            cache: None,
+            offline: true,
+        };
+        let twin = Arc::new(Twin::from_cache(config, recording).unwrap());
 
-        let page = include_str!("trace.html");
-        for unsafe_or_remote in [
-            "innerHTML",
-            "outerHTML",
-            "insertAdjacentHTML",
-            "document.write",
-            "eval(",
-            "http://",
-            "https://",
-            " src=",
-        ] {
-            assert!(!page.contains(unsafe_or_remote), "{unsafe_or_remote}");
-        }
+        let network = json!({"jsonrpc": "2.0", "id": "a", "method": "getNetwork"});
+        let reply = ask(&twin, Some("localhost:1"), network.clone())
+            .await
+            .unwrap();
+        assert_eq!(reply["id"], "a");
+        assert_eq!(
+            reply["result"]["friendbotUrl"],
+            "http://localhost:1/friendbot"
+        );
+        // A Twin in a web page has no address.
+        let reply = ask(&twin, None, network.clone()).await.unwrap();
+        assert_eq!(reply["result"]["passphrase"], twin.passphrase());
+        assert!(reply["result"].get("friendbotUrl").is_none());
+
+        // A request without an id gets no reply.
+        let notification = json!({"jsonrpc": "2.0", "method": "getHealth"});
+        assert!(ask(&twin, None, notification.clone()).await.is_none());
+        let unknown = json!({"id": 2, "method": "twin_nothing"});
+        let batch = json!([network, notification, unknown]);
+        let replies = ask(&twin, None, batch).await.unwrap();
+        assert_eq!(replies.as_array().unwrap().len(), 2);
+        assert_eq!(replies[1]["error"]["code"], -32601);
+
+        assert_eq!(
+            ask(&twin, None, json!([])).await.unwrap()["error"]["code"],
+            -32600
+        );
+        let not_json = answer(&twin, None, b"{").await.unwrap();
+        assert_eq!(not_json["error"]["code"], -32700);
     }
 }

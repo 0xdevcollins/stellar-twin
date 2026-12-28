@@ -1,12 +1,14 @@
 [workspace]
 resolver = "2"
-members = ["crates/twin-core", "crates/twin-rpc", "crates/twin-cli"]
+members = ["crates/twin-core", "crates/twin-rpc", "crates/twin-cli", "crates/twin-wasm"]
+# twin-wasm is for web pages only: scripts/build-wasm.sh builds it.
+default-members = ["crates/twin-core", "crates/twin-rpc", "crates/twin-cli"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
-rust-version = "1.84"
+rust-version = "1.89"
 
 [workspace.dependencies]
 soroban-env-host = { version = "=30.0.1", features = ["recording_mode"] }
@@ -32,3 +34,12 @@ ed25519-dalek = "2"
 stellar-xdr = { version = "=30.0.0", features = ["serde"] }
 stellar-strkey = "=1.0.1"
 getrandom = "0.2"
+
+# For twin-wasm, which visitors download: "s" makes it a third smaller than 3
+# does, and hardly slower.
+[profile.web]
+inherits = "release"
+opt-level = "s"
+codegen-units = 1
+lto = true
+strip = true

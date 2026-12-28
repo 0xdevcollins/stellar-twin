@@ -8,7 +8,7 @@ Notes for anyone, human or agent, working in this repository.
 make demo
 ```
 
-Needs Rust, the Stellar CLI and python3. It runs on the fork of mainnet
+Needs Rust 1.91 or later, the Stellar CLI and python3. It runs on the fork of mainnet
 recorded in `demo/mainnet.json.gz`, so once Cargo has Twin's dependencies it
 needs no network, and it exits with 0 only if every step worked. Set the port
 with `make demo TWIN_PORT=8010` if 8000 is taken. The script uses a temporary
@@ -16,7 +16,7 @@ Stellar CLI config and stops Twin when it exits. `make docker-demo` needs only
 Docker.
 
 It shows a whale, a 40% XLM price drop through the oracle's impersonated admin,
-and a real Blend position liquidated, traced and reverted
+and a Blend borrower's position liquidated, traced and reverted
 (`scripts/price-drop.sh`, with the steps in `scripts/price_drop.py`).
 `make demo-live` runs the same on a new fork, which needs internet access to
 `mainnet.sorobanrpc.com`.
@@ -50,6 +50,15 @@ tests, which need no network. `contracts/receipts` is its own workspace: run
 Twin that forks mainnet:
 `cd js && npm ci && TWIN_BIN=../target/release/twin npm test`.
 
+`make test-web` lints Twin's engine for web pages, builds it and tests it in Node
+against `make demo`'s numbers, then builds and tests the web page. It needs Node 22.12 or later, the
+`wasm32-unknown-unknown` target, and network access only for `npm ci`. If the
+demo's numbers change, change them in `js/test/web/engine.test.mjs` too. The
+plain `cargo` commands above skip that crate.
+
+`.github/workflows/checks.yml` runs `make check`, `make test`, `make test-web` and
+`make demo` on every push to GitHub.
+
 To check against mainnet, run Twin and then
 `scripts/compare-simulation.py --twin <url> --source <G...> "<CONTRACT> <fn> [args]"`
 for simulation, or `scripts/check-recovery.py --twin <url>` right after the
@@ -76,7 +85,9 @@ release, run `./scripts/package.sh <target>`.
   `follow.rs` reads the ledgers mainnet closes after the fork and keeps what
   changed entries held before. `conformance.rs` replays mainnet transactions.
   `bundle.rs` records and replays what a Twin did, and `receipt.rs` reads
-  receipts from the contract. `cache.rs` is the `--cache` file.
+  receipts from the contract. `cache.rs` is the `--cache` file. `platform.rs` is
+  what Twin needs from the machine (the time, random bytes, a deep stack), with
+  a version for web pages.
 - `crates/twin-core/src/apply`: applying a transaction. `validate.rs` holds
   stellar-core's checks in its order, `signatures.rs` its signature
   algorithm, `fees.rs` resource fees, `soroban.rs` the three Soroban
@@ -84,13 +95,28 @@ release, run `./scripts/package.sh <target>`.
   Payment, ChangeTrust; tests in `classic_tests.rs`), `realkeys.rs` the
   real-key guard, `modules.rs` the compiled-contract cache, `working.rs` the writes of the ledger being
   closed, and `mod.rs` the order of a ledger close.
-- `crates/twin-rpc`: the JSON-RPC server (axum); `history.rs` serves
+- `crates/twin-rpc`: the JSON-RPC methods (`lib.rs`) and the HTTP server that
+  serves them (`server.rs`, axum); `history.rs` serves
   getTransaction(s), getLedgers and getEvents, `fee_stats.rs` getFeeStats,
   `cheats.rs` the `twin_*` methods' parameters, `origins.rs` which web pages
   may call Twin, and `trace.html` the page at `/trace`.
 - `crates/twin-cli`: the `twin` binary; `dev_accounts.rs` makes and keeps
   the random dev account keys, `conformance.rs` and `receipt.rs` the commands
   of those names.
+- `crates/twin-wasm`: the engine for web pages, built by
+  `scripts/build-wasm.sh`. `js/twin-engine.mjs` there loads it, and
+  `js/price-drop.mjs` does the demo's steps on it. It is not a default member of
+  the workspace, so `cargo build` skips it.
+- `web`: the web page, plain HTML, CSS and JavaScript, which
+  `scripts/build-page.sh` puts in `target/page/` with the engine, the Stellar JS
+  SDK and the fonts. `page.js` is what the visitor does and sees, `story.js` the
+  words and numbers for each state, `twin.js` and `twin-worker.js` run the
+  engine off the page's thread, and `loan.js` does the steps on it.
+  `mainnet.json.gz` is a fork from 28 December 2026 that holds every open loan in
+  Blend's v2 pools (`test/loans.json` lists them), made with `twin fork mainnet
+  --cache`. `recorded.json` is the saved run for browsers that cannot run the
+  engine. If the steps or the engine's numbers change, make it again with
+  `npm --prefix web run record`, never by hand.
 - `contracts/receipts`: the receipts contract, built like the example below.
   `receipt.rs` in twin-core decodes its storage, so change both together.
 - `js`: a typed client for the `twin_*` methods and a test fixture.
@@ -124,10 +150,16 @@ release, run `./scripts/package.sh <target>`.
   receipts: they cannot be changed.
 - Twin listens on localhost by default and refuses web pages from other sites.
   Keep it that way: the `twin_*` methods have no authentication.
+- The web page loads nothing from other sites, asks for no key and works without
+  a server; its Content-Security-Policy says so. What the engine did not just
+  work out is marked "Recording". The numbers of its first view and of its chart
+  are plain text in `index.html`, so `web/test` checks them against the engine.
 - `trace.html` shows values that contracts chose, so it puts them on the page
   as text only, and it loads nothing from other sites.
 - Offline, what is not in the cache file is reported as absent, marked
   `unverified`, counted and warned about. Never serve it as certain.
+- `scripts/price_drop.py` and `crates/twin-wasm/js/price-drop.mjs` do the same
+  steps. Change both together.
 - Dev account keys are random for each install. Never add fixed or
   well-known keys.
 - Impersonation must never write Twin's signer into stored state.

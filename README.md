@@ -1,6 +1,8 @@
 # Twin
 
-A writable copy of Stellar mainnet that speaks the standard Stellar RPC.
+A writable copy of Stellar mainnet that speaks the standard Stellar RPC. Try a
+change on the real contracts, pools and balances before you send it to mainnet,
+and see how far you can trust each result.
 
 `twin fork mainnet` starts a local server that answers the same JSON-RPC as
 any Stellar RPC node. Point the Stellar CLI, the JS SDK or your own tests at
@@ -12,15 +14,50 @@ every entry says how sure Twin is that it matches mainnet at the fork ledger.
 make demo
 ```
 
-runs a price crash and a real Blend liquidation on a recorded fork of mainnet,
-without a connection to mainnet (see "How to run").
+runs a price crash and a Blend liquidation on real mainnet state, recorded on
+15 December 2026, without a connection to mainnet (see "How to run").
+
+How close is it to mainnet? That day Twin replayed 969 mainnet transactions, and
+all 969 matched mainnet's own record, fees included. Another 31 were skipped.
+`twin conformance --count 50` runs the same check on recent transactions.
+
+A receipt for the same liquidation, run on an earlier fork, is on Stellar testnet
+for anyone to check: contract
+[`CDVOOOD7…BGXHO`](https://stellar.expert/explorer/testnet/contract/CDVOOOD7QPDWSREQERVA4LDVBYAXSN7ORQLWBBL7GCWHNZ4FYBGBGXHO),
+transaction
+[`314bf50f…`](https://stellar.expert/explorer/testnet/tx/314bf50f0ec14e91bbfe95a5ba58dc9608a223fb49b38f05f1f523836d987f75).
+`make verify` checks it.
 
 ## Who it is for
 
 Teams that build Soroban contracts or integrations that touch mainnet
 protocols, and want to try a change against real state before they ship:
 rehearse a contract upgrade, test an integration against live pools and
-tokens, or reproduce a bug at a known ledger.
+tokens, or go back to a fork you saved earlier.
+
+Lending teams are one example. The Stellar Development Foundation's
+[DeFi security standards](https://stellar.org/blog/ecosystem/stellar-defi-security-standards-and-best-practices)
+ask them for checks that Twin can run on mainnet's own state:
+
+| The standards ask for | With Twin |
+|---|---|
+| Stress testing and scenario modeling | `make demo` drops XLM by 40% and shows which Blend borrowers can be liquidated |
+| Liquidation simulations | The same demo runs a liquidation through Blend's own contracts |
+| Oracle manipulation modeling | `twin_impersonate` the oracle's admin and post a wrong price through the oracle's own contract, as the demo does |
+| A parameter-change review process | Make the change on a Twin first, then post a receipt that reviewers can replay |
+| Rehearsed procedures for emergency action | Practise a pause or an upgrade as the real admin account (`G...` accounts so far), then undo it with `twin_revert` |
+
+Twin helps with these checks. It is not an audit.
+
+## Where to check each claim
+
+| Claim | Where to check it |
+|---|---|
+| It works: a price crash, a liquidation, its trace and an undo, in one command | `make demo` |
+| You can see how sure it is: every entry carries a mark, and someone else can repeat a rehearsal | `twin_info` at the end of the demo, then `make verify` |
+| It is useful: it runs checks that SDF's security standards ask for | The table above |
+| It finds real risk: one account owes 99.3% of Blend's main pool, and a 60% fall in XLM lets anyone liquidate it and 46 other loans, of 95 | `make page`, then `make test-web`, which counts all 95 again |
+| It behaves like mainnet for the operations it applies | `make test`, then `twin conformance --count 50` and the [full report](conformance/2026-12-15.json) |
 
 ## What works
 
@@ -65,6 +102,13 @@ today:
   fee breakdown. Open `/trace` on a running Twin to browse them.
 - `--cache <file>` keeps a fork in a file, to continue it later or share it,
   and `--offline` runs from that file alone.
+- Twin's engine also runs inside a web page. `./scripts/build-wasm.sh` builds it
+  as WebAssembly into `target/web-engine/`, about 1.4 MB with gzip. Each visitor
+  gets a private, offline copy of a recorded fork, which answers the same
+  JSON-RPC methods with the same code.
+- A web page built on that engine (`make page`): drop the price of XLM on a copy
+  of mainnet and liquidate the largest loan in Blend's main pool, in the browser
+  (see "The web page").
 - Random dev accounts for each install, funded when Twin forks.
 - `js/`: a typed client for the `twin_*` methods and a test fixture that
   starts a Twin, tested with the unmodified Stellar JS SDK 17.4.0.
@@ -81,7 +125,7 @@ The demo, in one command:
 make demo
 ```
 
-It needs Rust 1.84 or later, the Stellar CLI (tested with 30.0.1) and python3.
+It needs Rust 1.91 or later, the Stellar CLI (tested with 30.0.1) and python3.
 Cargo downloads Twin's dependencies the first time; after that nothing needs a
 network. With Docker instead of those three, run `make docker-demo`: it builds
 an image, then runs the demo in a container that has no network at all. If you
@@ -106,7 +150,7 @@ The demo runs on a fork of mainnet recorded in `demo/mainnet.json.gz`:
 http://127.0.0.1:8000/trace and look through it in a browser.
 
 `make demo-live` runs the same steps on a new fork, at mainnet's latest ledger.
-It takes about 25 seconds and needs internet access to
+It takes under two minutes and needs internet access to
 `mainnet.sorobanrpc.com`. The borrowers are ones that borrowed in the week
 before 15 December 2026. Their positions come from the fork, so the numbers
 change as they do on mainnet.
@@ -133,6 +177,26 @@ The Stellar CLI prints stellar.expert and Stellar Lab links after each
 transaction, because Twin uses mainnet's network passphrase. Those
 transactions exist only on your Twin, so the links do not resolve.
 
+### The web page
+
+```bash
+make page
+```
+
+builds a page in `target/page/` and serves it at http://127.0.0.1:8080. Twin's
+engine runs inside the page, on a fork of mainnet recorded on 28 December 2026
+at ledger 66,233,419. Drag the price of XLM down and the page posts the lower
+price through the oracle's own contract, asks Blend about the loan again and,
+from 57% to 60%, lets you liquidate it. Past 60%, Blend's price guard gives no
+price, so nobody can liquidate any of that pool's 29 loans until the next price
+update.
+
+The page is static files with no server behind them. It takes no keys and sends
+nothing to Stellar, and each visitor has a copy of their own. If the engine
+cannot start in a browser, the page says so and shows a saved run of the same
+steps, marked "Recording". It needs what `scripts/build-wasm.sh` needs, Rust
+with the `wasm32-unknown-unknown` target, and Node 22.12 or later.
+
 ### Install
 
 On a Mac or Linux, with an Arm or Intel processor, without compiling anything:
@@ -149,7 +213,7 @@ against the release's checksums, and puts it in `~/.local/bin`. Set
 certificate, so a Mac blocks one that you download with a browser; the script's
 runs.
 
-Or build it, with Rust 1.84 or later. Then type `./target/release/twin` in place
+Or build it, with Rust 1.91 or later. Then type `./target/release/twin` in place
 of `twin`:
 
 ```bash
@@ -276,10 +340,22 @@ impersonated needs no signature from that account. For example, acting as
 Circle's USDC issuer to send 100 USDC to `carol`:
 
 ```bash
+ISSUER=GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN
+twin_rpc() {
+  curl -s http://127.0.0.1:8000 -H 'content-type: application/json' \
+    -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$1\",\"params\":$2}"
+}
+
+stellar keys generate carol
+stellar keys fund carol --network twin
+
+# Act as the issuer, and give carol a USDC trust line with nothing in it.
+twin_rpc twin_impersonate "{\"address\":\"$ISSUER\"}"
+twin_rpc twin_setBalance "{\"address\":\"$(stellar keys address carol)\",\"asset\":\"USDC:$ISSUER\",\"amount\":\"0\"}"
+
 stellar tx new payment --network twin --build-only \
-  --source-account GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN \
-  --destination carol --amount 1000000000 \
-  --asset USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN \
+  --source-account $ISSUER --destination carol \
+  --amount 1000000000 --asset USDC:$ISSUER \
   | stellar tx send --network twin
 ```
 
@@ -438,12 +514,13 @@ What this does and does not say:
   expose them or their order depends on stellar-core's internal state: the
   order of an operation's changes to different entries, and the ledger a TTL
   was last modified in before the transaction.
-- A match is not automatic. In a run of 400 transactions, starting from a wrong
-  close time or a fee payer's balance off by one stroop broke every match, and
-  contract amounts off by one broke 9.
-- The rate says nothing about two inputs: a wrong random seed, or a wrong size
-  of mainnet's live state (which sets rent fees), broke none of the 400. Twin
-  takes both from mainnet's records.
+- Diagnostic events, which carry the CPU and memory counts, are not compared
+  either. In a separate check of 75 contract calls, memory matched in all 75.
+  Twin's CPU count was higher than mainnet's in 61 and equal in the rest: the
+  median difference was 0.16% and the largest 0.49%. Fees were not affected.
+- The rate says nothing about two inputs, the random seed and the size of
+  mainnet's live state (which sets rent fees). Twin takes both from mainnet's
+  records.
 - If mainnet's records no longer say what a transaction read, such as a
   temporary entry that has expired since, it is skipped and counted.
 
@@ -562,7 +639,8 @@ upgraded, and a receipt cannot be changed.
   only known difference when enforcing is that it can shorten diagnostic
   events.
 - `invoke_time_nsecs` in the `core_metrics` diagnostic events is Twin's own
-  timing.
+  timing. The CPU count there can be up to about 0.5% higher than mainnet's, and
+  some of the read and write counters differ (see "Conformance").
 - `getVersionInfo` names Twin and reports no captive core, since there is none.
 - Stellar RPC seeds the host's random number generator at random for each
   simulation; Twin derives the seed from the transaction and the ledger, so
@@ -574,21 +652,22 @@ upgraded, and a receipt cannot be changed.
   even if it existed at the fork and was deleted afterwards, and a longer time
   to live is not seen as a change.
 - Twin does not cap a simulation's reads or memory the way Stellar RPC does.
+- In a web page Twin is always offline and has no address, so no friendbot. If
+  its engine panics, that copy stops, where the server returns an error.
 
-## Existing tools and how Twin differs
+## What Twin focuses on
 
-- [soroban-fork](https://github.com/lobotomoe/soroban-fork) also forks Soroban
-  state from a live network. When we checked on 14 December 2026, its latest
-  release (0.9.5) was built on soroban-env-host 25. Twin is a separate
-  codebase built during the hackathon; see soroban-fork's README for what it
-  supports.
-- `stellar snapshot create` (Stellar CLI) saves the ledger entries you name, at
-  a ledger you choose, into a file that soroban-sdk tests can load. It is exact
-  at that ledger and works offline, but it runs inside a Rust test rather than
-  as a server, and you choose up front what to include.
-- Twin runs as an RPC server, so any client that speaks Stellar RPC works
-  unchanged, runs the current protocol's host, copies state on demand, and
-  marks how exact each entry is.
+There are other ways to test against copied Stellar state. Twin's focus is
+results you can check:
+
+- It is a server that speaks standard Stellar RPC, so the clients you already
+  use work unchanged.
+- It runs mainnet's current protocol and copies state as you read it, so there
+  is nothing to list up front.
+- Every entry says how sure Twin is of it.
+- `twin conformance` measures how often Twin matches mainnet, and you can run
+  it yourself.
+- A receipt lets someone else repeat your rehearsal and compare the results.
 
 ## Layout
 
@@ -597,6 +676,7 @@ crates/twin-core        state layers, ledger follower, simulation, applying
                         transactions (apply/), conformance, bundles
 crates/twin-rpc         JSON-RPC server
 crates/twin-cli         the twin binary: fork, conformance, receipt, verify
+crates/twin-wasm        the engine for web pages, and the JavaScript that loads it
 contracts/receipts      the receipts contract
 js/                     TypeScript client and test fixture
 conformance/            full reports of published conformance runs
@@ -605,11 +685,13 @@ demo/                   the recorded fork that make demo runs on
 examples/counter        a small contract for make deploy-demo
 scripts/                the demos, the installer, and checks against mainnet
 Makefile, Dockerfile    the commands above, and the images
-.github/workflows       builds the downloads for each release
+.github/workflows       runs the tests, and builds the downloads for each release
 ```
 
 Run the tests with `cargo test`, here and in `contracts/receipts`. They need no
-network. `js/README.md` says how to run the JS tests, which do.
+network. `make test-web` builds the engine for web pages and checks that it gives
+the demo's numbers. `js/README.md` says how to run the other JS tests, which need
+mainnet.
 
 ## On-chain
 
@@ -631,6 +713,16 @@ what `stellar contract build` gave for `contracts/receipts` with Stellar CLI
 Twin itself runs on your machine. Transactions applied on a Twin are not on any
 public network.
 
+## How Twin was built
+
+Built from scratch during the hackathon, with AI coding help (Claude). The first
+commits were made together once the first parts worked, so they sit seconds
+apart.
+
 ## License
 
 Apache-2.0.
+
+"Stellar" is a trademark of the Stellar Development Foundation. This is
+independent software, not affiliated with, sponsored or endorsed by the Stellar
+Development Foundation.

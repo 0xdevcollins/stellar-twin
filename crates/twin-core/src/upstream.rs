@@ -6,21 +6,30 @@
 //! (crate::follow).
 
 use anyhow::{anyhow, bail, Context, Result};
+#[cfg(not(target_family = "wasm"))]
+use reqwest::blocking::Client;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(not(target_family = "wasm"))]
 use std::time::Duration;
 
 /// Stellar RPC accepts at most this many keys in one getLedgerEntries call.
 pub const MAX_KEYS_PER_CALL: usize = 200;
 
+#[cfg(not(target_family = "wasm"))]
 const ATTEMPTS: u32 = 4;
+
+/// A web page has no blocking HTTP client, so a Twin in one is offline: there
+/// can be no value of this type.
+#[cfg(target_family = "wasm")]
+enum Client {}
 
 pub struct Upstream {
     url: String,
     /// None for a Twin that is offline: every call is then an error.
-    client: Option<reqwest::blocking::Client>,
+    client: Option<Client>,
     next_id: AtomicU64,
     calls: AtomicU64,
 }
@@ -80,8 +89,14 @@ pub struct RawEntries {
 }
 
 impl Upstream {
+    #[cfg(target_family = "wasm")]
+    pub fn new(_url: &str) -> Result<Self> {
+        bail!("a Twin in a web page can only be offline")
+    }
+
+    #[cfg(not(target_family = "wasm"))]
     pub fn new(url: &str) -> Result<Self> {
-        let client = reqwest::blocking::Client::builder()
+        let client = Client::builder()
             .timeout(Duration::from_secs(30))
             .user_agent(concat!("stellar-twin/", env!("CARGO_PKG_VERSION")))
             .build()
@@ -135,13 +150,24 @@ impl Upstream {
         };
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let body = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        self.post(client, method, &body)
+    }
+
+    #[cfg(target_family = "wasm")]
+    fn post(&self, client: &Client, _: &str, _: &Value) -> Result<Result<Value, Value>> {
+        match *client {}
+    }
+
+    /// Posts a call, trying again if upstream is busy.
+    #[cfg(not(target_family = "wasm"))]
+    fn post(&self, client: &Client, method: &str, body: &Value) -> Result<Result<Value, Value>> {
         let mut last_error = anyhow!("no attempt made");
         for attempt in 0..ATTEMPTS {
             if attempt > 0 {
                 std::thread::sleep(Duration::from_millis(250 * 2u64.pow(attempt)));
             }
             self.calls.fetch_add(1, Ordering::Relaxed);
-            let response = match client.post(&self.url).json(&body).send() {
+            let response = match client.post(&self.url).json(body).send() {
                 Ok(r) => r,
                 Err(e) => {
                     last_error = anyhow!(e).context(format!("{method} to {}", self.url));

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Twin demo: a whale, a 40% XLM price drop, and a real Blend liquidation, on
+# Twin demo: a whale, a 40% XLM price drop, and a Blend liquidation, on
 # a writable copy of mainnet. Then the liquidation's trace, and a revert.
 # Nothing is sent to mainnet. The steps are in scripts/price_drop.py.
 #

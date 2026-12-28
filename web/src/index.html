@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
+<title>Twin: what if XLM fell 60%?</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="Drop the price of XLM on a working copy of Stellar mainnet, and liquidate its largest Blend loan. It runs in your browser.">
+<meta property="og:type" content="website">
+<meta property="og:title" content="What if XLM fell 60%?">
+<meta property="og:description" content="Drop the price on a working copy of Stellar mainnet, in your browser.">
+<meta name="theme-color" content="#161514">
+<link rel="icon" href="favicon.ico" sizes="32x32">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="preload" href="fonts/fredoka.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+<script type="module" src="page.js"></script>
+</head>
+<body>
+
+<header>
+  <picture>
+    <source media="(min-width: 1080px)" srcset="img/logo-large.svg">
+    <img src="img/logo-small.svg" alt="Twin">
+  </picture>
+  <nav aria-label="Page">
+    <a class="wide" href="#how">How it works</a>
+    <a href="#install">Install</a>
+    <a href="https://github.com/0xdevcollins/stellar-twin">GitHub</a>
+  </nav>
+</header>
+
+<main>
+<section class="demo" aria-label="Try it">
+  <p class="notice" id="notice" role="status" hidden>
+    <b id="notice-name">Recording</b> <span id="notice-text"></span>
+  </p>
+  <noscript><p class="notice"><b>Not loaded</b> <span>This page needs JavaScript to run Twin.</span></p></noscript>
+
+  <div class="stage">
+    <div class="answer" aria-live="polite">
+      <h1 id="title">What if XLM
+fell 60%?</h1>
+      <p id="lead">One account owes 99.3% of everything borrowed from Blend’s main pool. This is a working copy of Stellar mainnet. Drop the price and see what happens.</p>
+    </div>
+
+    <div class="actions">
+      <button class="button loading" id="main-button" type="button" aria-disabled="true"><span>Loading your copy, 2.6 MB</span></button>
+      <button class="button quiet" id="undo" type="button" hidden>Undo</button>
+    </div>
+
+    <div class="stops" id="stops" role="group" aria-labelledby="stops-name">
+      <p id="stops-name">Or choose how far it falls</p>
+      <div>
+        <button type="button" value="20" aria-pressed="false">20%</button>
+        <button type="button" value="40" aria-pressed="false">40%</button>
+        <button type="button" value="56" aria-pressed="false">56%</button>
+        <button type="button" value="57" aria-pressed="false">57%</button>
+        <button type="button" value="60" aria-pressed="false">60%</button>
+        <button type="button" value="61" aria-pressed="false">61%</button>
+      </div>
+    </div>
+
+    <div class="drop" id="drop">
+      <div class="track" id="track">
+        <div class="no-price-zone"></div>
+        <div class="fallen-so-far"></div>
+        <!-- Up is mainnet's price, 0, and down is a fall, so the values are negative. -->
+        <div class="handle" id="handle" role="slider" tabindex="0" aria-orientation="vertical" aria-label="Price of XLM on your copy" aria-valuemin="-70" aria-valuemax="0" aria-valuenow="0" aria-valuetext="XLM at mainnet’s price"></div>
+      </div>
+      <p class="mark mainnet">$0.1100<br>on mainnet</p>
+      <p class="mark liquidation">Liquidation line<br>$0.0477</p>
+      <p class="mark no-price"><span class="wide">Past 60%, Blend<br>has no price</span><span class="narrow">No price<br>past 60%</span></p>
+      <p class="hint">Drag down to<br>drop the price</p>
+      <p class="copy"><b id="fall"></b><span id="copy-price"></span> <span class="your-copy">your copy</span></p>
+    </div>
+  </div>
+
+  <dl class="facts">
+    <div id="owes"><dt>GCTS…JUF6 owes</dt><dd class="value">23.76M USDC</dd><dd class="note">99.3% of all debt in this pool</dd></div>
+    <div id="backing"><dt>Backed by</dt><dd class="value">$76.9M of XLM</dd><dd class="note">698.5M XLM</dd></div>
+    <div id="health"><dt>Health</dt><dd class="value">2.31</dd><dd class="note">Below 1.00, anyone can liquidate it</dd></div>
+  </dl>
+
+  <div class="calls" id="calls" hidden>
+    <h2>Every call Blend made</h2>
+    <div>
+      <section><h3>1. Open the auction</h3><ol id="calls-1"></ol></section>
+      <section><h3>2. Take it, 200 ledgers later</h3><ol id="calls-2"></ol></section>
+    </div>
+  </div>
+
+  <div class="source">
+    <p>Copied from mainnet at ledger 66,233,419 on 28 December 2026. We change the price. The loans, contracts and rules are mainnet’s.</p>
+    <p>Twin made the money you use here. Nothing is sent to Stellar. We never ask for a key.</p>
+  </div>
+</section>
+
+<section>
+  <h2>At 60%, almost half of Blend’s loans break.</h2>
+  <table class="bars">
+    <caption class="hidden">Open loans that anyone could liquidate after a fall of XLM</caption>
+    <thead class="hidden"><tr><th scope="col">Fall</th><th scope="col">Loans</th></tr></thead>
+    <tbody>
+      <tr class="n0"><th scope="row">0%</th><td>0 of 95</td></tr>
+      <tr class="n14"><th scope="row">−20%</th><td>14 of 95</td></tr>
+      <tr class="n39"><th scope="row">−40%</th><td>39 of 95</td></tr>
+      <tr class="n47"><th scope="row">−60%</th><td>47 of 95</td></tr>
+      <tr class="n6"><th scope="row">−61%</th><td>6 of 95</td></tr>
+    </tbody>
+  </table>
+  <p class="small">Open loans in Blend’s v2 pools that anyone could liquidate once both of the price feeds they use show the fall. At 61% the price guard blocks most of them. Recorded on 28 December 2026 at ledger 66,233,419. One $182 loan is counted but could not be judged, because its asset has no price. “make test-web” counts them again.</p>
+</section>
+
+<section>
+  <h2>A 40% fall breaks two of these three.</h2>
+  <table class="loans" role="table">
+    <thead role="rowgroup"><tr role="row"><th role="columnheader">Account</th><th role="columnheader">Owes</th><th role="columnheader">Backed by</th><th role="columnheader">Health on mainnet</th><th role="columnheader">Health on the copy</th><th role="columnheader">Result</th></tr></thead>
+    <tbody role="rowgroup">
+      <tr role="row"><td role="cell">GCWV…QJGQ</td><td role="cell">1,951 EURC</td><td role="cell">38,042 XLM + 17 EURC</td><td role="cell">1.54</td><td role="cell">0.93</td><td role="cell">Can be liquidated</td></tr>
+      <tr role="row"><td role="cell">GDFC…RABH</td><td role="cell">4,267 USDC + 1,006 EURC</td><td role="cell">111,555 XLM + 1 EURC</td><td role="cell">1.76</td><td role="cell">1.06</td><td role="cell">Safe</td></tr>
+      <tr role="row"><td role="cell">GAZX…LAPL</td><td role="cell">9,565 EURC</td><td role="cell">168,842 XLM</td><td role="cell">1.39</td><td role="cell">0.83</td><td role="cell">Can be liquidated</td></tr>
+    </tbody>
+  </table>
+  <p class="small">XLM fell from $0.1186 to $0.0712. Twin then liquidated the first loan: 1,277.65 EURC paid, 22,072.72 XLM received. Recorded with “make demo” on a copy from 15 December 2026, ledger 66,007,053. You can run it yourself.</p>
+</section>
+
+<section class="how" id="how">
+  <h2>How it works</h2>
+  <p>This page runs Twin’s engine in your browser, on a saved copy of mainnet’s accounts and contracts. When you drop the price, Twin sends a price update to Blend’s price feed on that copy. When you liquidate, Blend’s own contracts run. There is no server behind the page.</p>
+</section>
+
+<section class="install" id="install">
+  <h2>Point your own tools at a copy of mainnet.</h2>
+  <p>Install Twin to get an address your wallet, tests and scripts can connect to. Then run “twin fork mainnet”.</p>
+  <div class="command">
+    <code id="command">curl -fsSL https://raw.githubusercontent.com/0xdevcollins/stellar-twin/main/scripts/install.sh | sh</code>
+    <button id="copy" type="button" aria-live="polite">Copy</button>
+  </div>
+  <p class="label">Nothing you send to Twin reaches mainnet.</p>
+</section>
+</main>
+
+<footer>
+  <img src="img/logo-large.svg" alt="Twin">
+  <p>“Stellar” is a trademark of the Stellar Development Foundation. Twin is independent software, not affiliated with, sponsored or endorsed by the Stellar Development Foundation.</p>
+</footer>
+
+</body>
+</html>

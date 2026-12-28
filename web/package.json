@@ -1,0 +1,22 @@
+{
+  "name": "stellar-twin-page",
+  "private": true,
+  "description": "Twin's web page: a price drop and a Blend liquidation, in the visitor's browser",
+  "license": "Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "build": "../scripts/build-page.sh",
+    "prerecord": "npm run build",
+    "record": "node record.mjs",
+    "pretest": "npm run build",
+    "test": "node --test \"test/*.test.mjs\""
+  },
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "dependencies": {
+    "@fontsource-variable/fredoka": "6.0.0",
+    "@fontsource-variable/martian-mono": "6.0.1",
+    "@stellar/stellar-sdk": "17.4.0"
+  }
+}

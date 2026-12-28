@@ -106,6 +106,10 @@ TWIN_BIN=/path/to/stellar-twin/target/release/twin npm test
 Twin forks from a public endpoint, which limits how often it can be called. Set
 `TWIN_RPC` to fork from your own.
 
+`npm run test:web` tests Twin's engine for web pages (`crates/twin-wasm`)
+instead. It builds that first, so it needs Rust with the
+`wasm32-unknown-unknown` target, and no network.
+
 ## License
 
 Apache-2.0.

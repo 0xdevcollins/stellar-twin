@@ -2670,6 +2670,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "stellar-twin-wasm"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde_json",
+ "stellar-twin-core",
+ "stellar-twin-rpc",
+ "tracing",
+]
+
+[[package]]
 name = "stellar-xdr"
 version = "30.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -7,6 +7,7 @@
 //! crate Stellar RPC calls.
 
 use crate::impersonate::Impersonation;
+use crate::platform::on_deep_stack;
 use crate::state::View;
 use crate::Twin;
 use anyhow::{anyhow, Result};
@@ -28,9 +29,6 @@ use soroban_simulation::simulation::{
 };
 use soroban_simulation::{AutoRestoringSnapshotSource, NetworkConfig};
 use std::rc::Rc;
-
-/// Simulation runs deep host recursion; Stellar RPC gives it 100 MiB.
-const SIMULATION_STACK: usize = 100 * 1024 * 1024;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -73,18 +71,7 @@ struct Input {
 /// field, as Stellar RPC reports them.
 pub fn simulate(twin: &Twin, params: &SimulateParams) -> Value {
     let latest = twin.ledger().sequence;
-    let outcome = std::thread::scope(|scope| {
-        let handle = std::thread::Builder::new()
-            .name("twin-simulate".into())
-            .stack_size(SIMULATION_STACK)
-            .spawn_scoped(scope, || run(twin, params));
-        match handle {
-            Ok(h) => h
-                .join()
-                .unwrap_or_else(|_| Err(anyhow!("simulation panicked"))),
-            Err(e) => Err(anyhow!("could not start a simulation thread: {e}")),
-        }
-    });
+    let outcome = on_deep_stack("twin-simulate", "simulation", || run(twin, params));
     match outcome {
         Ok(v) => v,
         Err(e) => json!({"error": format!("{e:#}"), "latestLedger": latest}),
@@ -102,48 +89,34 @@ pub fn call(
 ) -> Result<InvokeHostFunctionSimulationResult> {
     let ledger = twin.ledger();
     let network_id = twin.network_id();
-    std::thread::scope(|scope| {
-        let handle = std::thread::Builder::new()
-            .name("twin-call".into())
-            .stack_size(SIMULATION_STACK)
-            .spawn_scoped(
-                scope,
-                move || -> Result<InvokeHostFunctionSimulationResult> {
-                    let view = Rc::new(view);
-                    let network_config = NetworkConfig::load_from_snapshot(view.as_ref())
-                        .map_err(|e| storage_error(&view, ledger.sequence).unwrap_or(e))?;
-                    let mut ledger_info = LedgerInfo {
-                        protocol_version: ledger.protocol_version,
-                        sequence_number: ledger.sequence,
-                        timestamp: ledger.close_time,
-                        network_id,
-                        base_reserve: ledger.base_reserve,
-                        ..Default::default()
-                    };
-                    network_config.fill_config_fields_in_ledger_info(&mut ledger_info);
-                    let result = simulate_invoke_host_function_op(
-                        view.clone(),
-                        &network_config,
-                        &SimulationAdjustmentConfig::no_adjustments(),
-                        &ledger_info,
-                        host_function,
-                        RecordingInvocationAuthMode::recording(false, false),
-                        source,
-                        [0; 32],
-                        true,
-                    );
-                    if let Some(e) = storage_error(&view, ledger.sequence) {
-                        return Err(e);
-                    }
-                    result
-                },
-            );
-        match handle {
-            Ok(h) => h
-                .join()
-                .unwrap_or_else(|_| Err(anyhow!("the call panicked"))),
-            Err(e) => Err(anyhow!("could not start a thread for the call: {e}")),
+    on_deep_stack("twin-call", "the call", move || {
+        let view = Rc::new(view);
+        let network_config = NetworkConfig::load_from_snapshot(view.as_ref())
+            .map_err(|e| storage_error(&view, ledger.sequence).unwrap_or(e))?;
+        let mut ledger_info = LedgerInfo {
+            protocol_version: ledger.protocol_version,
+            sequence_number: ledger.sequence,
+            timestamp: ledger.close_time,
+            network_id,
+            base_reserve: ledger.base_reserve,
+            ..Default::default()
+        };
+        network_config.fill_config_fields_in_ledger_info(&mut ledger_info);
+        let result = simulate_invoke_host_function_op(
+            view.clone(),
+            &network_config,
+            &SimulationAdjustmentConfig::no_adjustments(),
+            &ledger_info,
+            host_function,
+            RecordingInvocationAuthMode::recording(false, false),
+            source,
+            [0; 32],
+            true,
+        );
+        if let Some(e) = storage_error(&view, ledger.sequence) {
+            return Err(e);
         }
+        result
     })
 }
 

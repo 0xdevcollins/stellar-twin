@@ -14,6 +14,7 @@ pub mod follow;
 pub mod friendbot;
 pub mod impersonate;
 pub mod network;
+mod platform;
 pub mod receipt;
 pub mod simulate;
 pub mod state;
@@ -23,6 +24,7 @@ pub mod upstream;
 use anyhow::{anyhow, bail, Context, Result};
 use chain::Chain;
 use follow::ForkHistory;
+use platform::real_time;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use soroban_env_host::xdr::{
@@ -171,6 +173,18 @@ impl Twin {
             ),
             None => Start::new(&config)?,
         };
+        Self::begin(config, start)
+    }
+
+    /// Continues the fork in `file`, the bytes of a cache file, where there is
+    /// no disk to read one from: in a web page.
+    pub fn from_cache(config: TwinConfig, file: &[u8]) -> Result<Self> {
+        let loaded = cache::read(file, "this file")?;
+        let start = Start::resume(&config, loaded)?;
+        Self::begin(config, start)
+    }
+
+    fn begin(config: TwinConfig, start: Start) -> Result<Self> {
         let Start {
             upstream,
             passphrase,
@@ -586,17 +600,10 @@ fn fetch_ledger(upstream: &Upstream, sequence: u32) -> Result<upstream::LedgerRe
         .context(format!("reading fork ledger {sequence}")))
 }
 
-/// The computer's clock, in Unix seconds.
-fn real_time() -> Result<i64> {
-    Ok(std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_secs() as i64)
-}
-
-/// A random ed25519 key from the operating system's generator.
+/// A random ed25519 key.
 fn random_key() -> Result<ed25519_dalek::SigningKey> {
     let mut seed = [0u8; 32];
-    getrandom::getrandom(&mut seed).map_err(|e| anyhow!("no random bytes: {e}"))?;
+    platform::fill_random(&mut seed)?;
     Ok(ed25519_dalek::SigningKey::from_bytes(&seed))
 }
 
