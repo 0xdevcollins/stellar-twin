@@ -11,11 +11,14 @@ stellar-xdr.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-reqwest.workspace = true
 tracing.workspace = true
 imbl.workspace = true
 sha2.workspace = true
 hex.workspace = true
 ed25519-dalek.workspace = true
-getrandom.workspace = true
 flate2.workspace = true
+
+# In a web page, the page does these two jobs (platform.rs, upstream.rs).
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+getrandom.workspace = true
+reqwest.workspace = true
