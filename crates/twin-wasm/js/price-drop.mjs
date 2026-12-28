@@ -58,6 +58,11 @@ const FILL_LIQUIDATION = 6;
 /** More than any position: Blend withdraws what there is. */
 const ALL = 10n ** 18n;
 
+/** An account's address that nobody has the key of. */
+function randomAddress(sdk) {
+  return sdk.StrKey.encodeEd25519PublicKey(crypto.getRandomValues(new Uint8Array(32)));
+}
+
 export class PriceDrop {
   #twin;
   #sdk;
@@ -72,10 +77,12 @@ export class PriceDrop {
     this.visitor = visitor;
   }
 
-  /** Makes the visitor, with 10,000 XLM. `sdk` is the Stellar JS SDK. */
-  static async start(twin, sdk, loans = LOANS) {
-    const key = crypto.getRandomValues(new Uint8Array(32));
-    const visitor = sdk.StrKey.encodeEd25519PublicKey(key);
+  /**
+   * Makes the visitor, with 10,000 XLM. `sdk` is the Stellar JS SDK. A run for
+   * the same `visitor` gives the same numbers again: fees depend a little on
+   * the address, so `received` can differ by a few stroops for another.
+   */
+  static async start(twin, sdk, loans = LOANS, visitor = randomAddress(sdk)) {
     const amount = String(10_000n * ONE);
     await twin.rpc("twin_setBalance", { address: visitor, asset: "native", amount });
     await twin.rpc("twin_impersonate", { address: visitor });

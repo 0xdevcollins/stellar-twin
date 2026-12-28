@@ -21,9 +21,12 @@ export class Loan {
     this.#demo = demo;
   }
 
-  /** `twin` is a Twin of twin-engine.mjs, and `sdk` the Stellar JS SDK. */
-  static async start(twin, sdk) {
-    return new Loan(await PriceDrop.start(twin, sdk, [LOAN]));
+  /**
+   * `twin` is a Twin of twin-engine.mjs, and `sdk` the Stellar JS SDK. Without
+   * a `visitor`, it makes a random address.
+   */
+  static async start(twin, sdk, visitor) {
+    return new Loan(await PriceDrop.start(twin, sdk, [LOAN], visitor));
   }
 
   get visitor() {

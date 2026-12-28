@@ -57,7 +57,9 @@ demo's numbers change, change them in `js/test/web/engine.test.mjs` too. The
 plain `cargo` commands above skip that crate.
 
 `.github/workflows/checks.yml` runs `make check`, `make test`, `make test-web` and
-`make demo` on every push to GitHub.
+`make demo` on every push to GitHub. `.github/workflows/pages.yml` runs
+`make test-web` on every push to `main`, then publishes `target/page/` at
+https://0xdevcollins.github.io/stellar-twin/.
 
 To check against mainnet, run Twin and then
 `scripts/compare-simulation.py --twin <url> --source <G...> "<CONTRACT> <fn> [args]"`
