@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Twin demo: a whale, a 40% XLM price drop, and a real Blend liquidation.
+"""Twin demo: a whale, a 40% XLM price drop, and a Blend liquidation.
 
 Runs against a Twin forked from mainnet, now or earlier (a recorded fork);
 scripts/price-drop.sh starts one and calls this. Every step happens on the
@@ -229,6 +229,8 @@ def main():
     closed = time.gmtime(int(rpc("getLatestLedger")["closeTime"]))
     print("\nMainnet as it was at ledger %d, closed %s UTC."
           % (fork, time.strftime("%d %B %Y %H:%M", closed)))
+    print("Everything below happens on this Twin only. Its transaction hashes are"
+          " not on any public network.")
 
     accounts = json.load(open(os.path.join(TWIN_HOME, "dev-accounts.json")))
     whale = accounts[0]
