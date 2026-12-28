@@ -99,22 +99,31 @@ export class PriceDrop {
   /**
    * Drops the price of XLM by `percent` of mainnet's, a whole number. The
    * oracle's own admin posts the new price, and Twin impersonates that admin.
-   * An earlier drop, and all that came after it, is undone first.
+   * An earlier drop, and all that came after it, is undone first. `feeds` are
+   * the oracles to post to, when the loans use others than the demo's.
    */
-  async drop(percent) {
+  async drop(percent, feeds = [REFLECTOR]) {
     if (!Number.isInteger(percent) || percent < 1 || percent > 99) {
       throw new RangeError("the drop must be a whole number of percent, from 1 to 99");
     }
     await this.undo();
     this.#snapshot = (await this.#twin.rpc("twin_snapshot")).id;
+    const posted = [];
+    for (const feed of feeds) posted.push(await this.#lower(feed, percent));
+    return posted[0];
+  }
 
-    const oracle = await this.#instanceStorage(REFLECTOR);
+  /** Posts one oracle's latest prices again, with XLM's lower. */
+  async #lower(feed, percent) {
+    const oracle = await this.#instanceStorage(feed);
     const { mask, prices } = oracle.cache[0][1];
     // The prices list holds one price for each asset whose mask bit is set.
     const isSet = (index) => (mask[index >> 3] >> (index & 7)) & 1;
-    if (!isSet(oracle.XLM)) throw new Error("the oracle's latest round has no XLM price");
+    // One of Reflector's oracles lists XLM by name, and the other by contract.
+    const xlm = oracle.XLM ?? oracle[XLM];
+    if (!isSet(xlm)) throw new Error("the oracle's latest round has no XLM price");
     let slot = 0;
-    for (let index = 0; index < oracle.XLM; index++) slot += isSet(index);
+    for (let index = 0; index < xlm; index++) slot += isSet(index);
     const lower = prices.map(BigInt);
     // Rounded up: a price rounded down has dropped by more than `percent`,
     // and Blend's oracle gives no price after a drop of more than 60%.
@@ -133,7 +142,7 @@ export class PriceDrop {
     });
     await this.#twin.rpc("twin_impersonate", { address: oracle.admin });
     const hash = await this.#send(
-      REFLECTOR,
+      feed,
       "set_price",
       updates,
       nativeToScVal(BigInt(time), { type: "u64" }),
