@@ -1,6 +1,8 @@
 # Twin
 
-A writable copy of Stellar mainnet that speaks the standard Stellar RPC.
+A writable copy of Stellar mainnet that speaks the standard Stellar RPC. Try a
+change on the real contracts, pools and balances before you send it to mainnet,
+and see how far you can trust each result.
 
 `twin fork mainnet` starts a local server that answers the same JSON-RPC as
 any Stellar RPC node. Point the Stellar CLI, the JS SDK or your own tests at
@@ -15,12 +17,46 @@ make demo
 runs a price crash and a Blend liquidation on real mainnet state, recorded on
 15 December 2026, without a connection to mainnet (see "How to run").
 
+How close is it to mainnet? That day Twin replayed 969 mainnet transactions, and
+all 969 matched mainnet's own record, fees included. Another 31 were skipped.
+`twin conformance --count 50` runs the same check on recent transactions.
+
+A receipt for the same liquidation, run on an earlier fork, is on Stellar testnet
+for anyone to check: contract
+[`CDVOOOD7…BGXHO`](https://stellar.expert/explorer/testnet/contract/CDVOOOD7QPDWSREQERVA4LDVBYAXSN7ORQLWBBL7GCWHNZ4FYBGBGXHO),
+transaction
+[`314bf50f…`](https://stellar.expert/explorer/testnet/tx/314bf50f0ec14e91bbfe95a5ba58dc9608a223fb49b38f05f1f523836d987f75).
+`make verify` checks it.
+
 ## Who it is for
 
 Teams that build Soroban contracts or integrations that touch mainnet
 protocols, and want to try a change against real state before they ship:
 rehearse a contract upgrade, test an integration against live pools and
 tokens, or go back to a fork you saved earlier.
+
+Lending teams are one example. The Stellar Development Foundation's
+[DeFi security standards](https://stellar.org/blog/ecosystem/stellar-defi-security-standards-and-best-practices)
+ask them for checks that Twin can run on mainnet's own state:
+
+| The standards ask for | With Twin |
+|---|---|
+| Stress testing and scenario modeling | `make demo` drops XLM by 40% and shows which Blend borrowers can be liquidated |
+| Liquidation simulations | The same demo runs a liquidation through Blend's own contracts |
+| Oracle manipulation modeling | `twin_impersonate` the oracle's admin and post a wrong price through the oracle's own contract, as the demo does |
+| A parameter-change review process | Make the change on a Twin first, then post a receipt that reviewers can replay |
+| Rehearsed procedures for emergency action | Practise a pause or an upgrade as the real admin account (`G...` accounts so far), then undo it with `twin_revert` |
+
+Twin helps with these checks. It is not an audit.
+
+## Where to check each claim
+
+| Claim | Where to check it |
+|---|---|
+| It works: a price crash, a liquidation, its trace and an undo, in one command | `make demo` |
+| You can see how sure it is: every entry carries a mark, and someone else can repeat a rehearsal | `twin_info` at the end of the demo, then `make verify` |
+| It is useful: it runs checks that SDF's security standards ask for | The table above |
+| It behaves like mainnet for the operations it applies | `make test`, then `twin conformance --count 50` and the [full report](conformance/2026-12-15.json) |
 
 ## What works
 
@@ -644,6 +680,16 @@ what `stellar contract build` gave for `contracts/receipts` with Stellar CLI
 Twin itself runs on your machine. Transactions applied on a Twin are not on any
 public network.
 
+## How Twin was built
+
+Built from scratch during the hackathon, with AI coding help (Claude). The first
+commits were made together once the first parts worked, so they sit seconds
+apart.
+
 ## License
 
 Apache-2.0.
+
+"Stellar" is a trademark of the Stellar Development Foundation. This is
+independent software, not affiliated with, sponsored or endorsed by the Stellar
+Development Foundation.
