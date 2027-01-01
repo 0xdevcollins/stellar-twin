@@ -150,6 +150,11 @@ release, run `./scripts/package.sh <target>`.
   `TWIN_STEPS=scripts/pause_pool.py TWIN_CACHE=demo/blend-pool.json.gz ./scripts/price-drop.sh`.
 - `examples/counter`: a small contract for `make deploy-demo`. It is its own Cargo
   workspace, built for wasm with `stellar contract build`.
+- `site`: the landing page, one HTML file with no build step: open it in a
+  browser. Its facts and commands come from `README.md`, so change both together.
+- `assets/logo`: the logo as SVG. `on-light`, `on-dark` and `on-orange` say what
+  to put it on. The colours are `#ff6a1a`, `#161514` and white. The orange half
+  is the copy; on orange it is white.
 
 ## Rules of the codebase
 

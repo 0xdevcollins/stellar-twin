@@ -1,0 +1,388 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Twin: your own copy of Stellar mainnet</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="Twin gives you your own copy of Stellar mainnet, to test against real contracts, tokens and balances on your machine.">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Twin: your own copy of Stellar mainnet">
+<meta property="og:description" content="Test against real contracts, tokens and balances, on your machine.">
+<meta name="theme-color" content="#161514">
+<link rel="icon" href="favicon.ico" sizes="32x32">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<!-- Fredoka and Martian Mono, both under the SIL Open Font License 1.1 -->
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fredoka:wght@400;500;600&family=Martian+Mono:wdth,wght@75,400&display=swap">
+<style>
+:root {
+  color-scheme: dark;
+  --ground: #161514;
+  --soft: #bdb9b4;
+  --you: #ff6a1a; /* always means "your copy" */
+}
+
+* { box-sizing: border-box; min-width: 0; }
+body {
+  margin: 0;
+  background: var(--ground);
+  color: #fff;
+  font: 400 18px/1.5 Fredoka, ui-rounded, system-ui, sans-serif;
+  overflow-x: clip;
+}
+h1, h2, p, ol { margin: 0; }
+h1, h2 { font-weight: 600; line-height: 1.1; text-wrap: balance; }
+a { color: inherit; text-underline-offset: 4px; text-decoration-thickness: 1px; }
+code, pre {
+  margin: 0;
+  font: 400 14px/1.75 'Martian Mono', ui-monospace, Menlo, monospace;
+  font-stretch: 75%;
+}
+:focus-visible { outline: 3px solid #fff; outline-offset: 3px; border-radius: 8px; }
+::selection { background: #fff; color: var(--ground); }
+nav { display: flex; gap: 30px; font-weight: 500; }
+nav a { display: inline-flex; align-items: center; min-height: 44px; }
+.band { padding-inline: max(5vw, 18px); }
+.in { max-width: 1080px; margin: auto; }
+
+/* Opening */
+#top {
+  position: relative;
+  min-height: 100vh;
+  min-height: 100svh;
+  overflow: hidden;
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  gap: clamp(18px, 3vh, 28px);
+  padding-block: 40px;
+  text-align: center;
+}
+#logo { display: block; width: min(620px, 78vw); height: auto; overflow: visible; }
+#top h1 { margin-top: 6px; font-size: clamp(23px, 3.4vw, 40px); }
+#top p {
+  max-width: 34em;
+  margin-top: -12px;
+  color: var(--soft);
+  font-size: clamp(17px, 1.6vw, 20px);
+  text-wrap: balance;
+}
+#install {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: min(940px, 100%);
+  height: 64px;
+  padding: 0 10px 0 28px;
+  border-radius: 99px;
+  background: var(--you);
+  color: var(--ground);
+}
+#install code { flex: 1; overflow: hidden; white-space: nowrap; text-align: left; font-size: 13px; }
+#copy {
+  flex: none;
+  min-width: 104px;
+  min-height: 44px;
+  border: 0;
+  border-radius: 99px;
+  background: var(--ground);
+  color: #fff;
+  font: 600 16px Fredoka, ui-rounded, system-ui, sans-serif;
+  cursor: pointer;
+}
+#copy:focus-visible { border-radius: 99px; }
+#drop {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 64px;
+  height: 64px;
+  border-radius: 50%;
+  background: var(--you);
+  visibility: hidden;
+  pointer-events: none;
+}
+
+/* Example */
+#example { padding-block: clamp(56px, 9vw, 120px); }
+#example h2 { margin-bottom: clamp(24px, 4vw, 48px); font-size: clamp(32px, 4.6vw, 56px); }
+#example ol { padding: 0; list-style: none; }
+#example li {
+  display: grid;
+  grid-template-columns: minmax(0, 4fr) minmax(0, 8fr);
+  gap: 8px clamp(20px, 4vw, 56px);
+  padding-block: 22px;
+  border-top: 1px solid #fff2;
+}
+#example li > p { font-weight: 500; font-size: 20px; line-height: 1.35; }
+#example pre { overflow-x: auto; padding-block: 2px; }
+#example .answer {
+  color: var(--you);
+  font-size: clamp(25px, 6vw, 68px);
+  line-height: 1.15;
+  letter-spacing: -.03em;
+}
+#example .note { margin-top: 8px; color: var(--soft); font-size: 17px; }
+
+/* Closing band and footer */
+#safe { padding-block: clamp(44px, 7vw, 92px); background: var(--you); color: var(--ground); }
+#safe .in {
+  display: grid;
+  grid-template-columns: minmax(0, 7fr) minmax(0, 5fr);
+  gap: 24px clamp(28px, 6vw, 88px);
+  align-items: end;
+}
+#safe h2 { font-size: clamp(32px, 5vw, 62px); }
+#safe p { max-width: 34em; }
+#safe :focus-visible { outline-color: var(--ground); }
+footer { padding-block: 26px 40px; color: var(--soft); font-size: 15px; }
+footer .in { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 6px 40px; align-items: center; }
+footer nav { color: #fff; }
+
+@media (max-width: 1060px) {
+  #install code {
+    -webkit-mask: linear-gradient(90deg, #000 84%, #0000);
+    mask: linear-gradient(90deg, #000 84%, #0000);
+  }
+}
+@media (max-width: 760px) {
+  #example li, #safe .in, footer .in { grid-template-columns: minmax(0, 1fr); }
+  #install { padding-left: 22px; }
+}
+</style>
+</head>
+<body>
+
+<header id="top" class="band">
+  <svg id="logo" viewBox="4 -16 176 84" role="img" aria-label="Twin">
+    <path fill="#fff" d="M11 5A7.5 7.5 0 0 1 26 5V43.5A5 5 0 0 0 31 48.5H31.5A7.5 7.5 0 0 1 31.5 63.5H31A20 20 0 0 1 11 43.5ZM7.5 18H31A7.5 7.5 0 0 1 31 33H7.5A7.5 7.5 0 0 1 7.5 18ZM43.5 27A7.5 7.5 0 0 1 58.5 27V43A5.5 5.5 0 0 0 69.5 43V27A7.5 7.5 0 0 1 84.5 27V43A20.5 20.5 0 0 1 43.5 43ZM69.5 27A7.5 7.5 0 0 1 84.5 27V43A5.5 5.5 0 0 0 95.5 43V27A7.5 7.5 0 0 1 110.5 27V43A20.5 20.5 0 0 1 69.5 43ZM115.5 27A7.5 7.5 0 0 1 130.5 27V56A7.5 7.5 0 0 1 115.5 56ZM135.5 40A20.5 20.5 0 0 1 176.5 40V56A7.5 7.5 0 0 1 161.5 56V40A5.5 5.5 0 0 0 150.5 40V56A7.5 7.5 0 0 1 135.5 56Z"/>
+    <g id="dot"><circle cx="123" cy="2.29" r="9.52" fill="#fff"/></g>
+  </svg>
+  <h1>Your own copy of Stellar mainnet</h1>
+  <p>Test against real contracts, tokens and balances, on your machine.</p>
+  <div id="install">
+    <code id="command">curl -fsSL https://raw.githubusercontent.com/0xdevcollins/stellar-twin/main/scripts/install.sh | sh</code>
+    <button id="copy" type="button" aria-label="Copy the install command"><span aria-live="polite">Copy</span></button>
+  </div>
+  <nav id="links" aria-label="Project">
+    <a href="https://github.com/0xdevcollins/stellar-twin">GitHub</a>
+    <a href="https://github.com/0xdevcollins/stellar-twin#how-to-run">Read the docs</a>
+  </nav>
+  <div id="drop"></div>
+</header>
+
+<main>
+  <section id="example" class="band"><div class="in">
+    <h2>Call a real contract</h2>
+    <ol>
+      <li>
+        <p>Start your copy</p>
+        <pre tabindex="0">twin fork mainnet</pre>
+      </li>
+      <li>
+        <p>Point the Stellar CLI at it</p>
+        <pre tabindex="0">stellar network add twin --rpc-url http://127.0.0.1:8000 \
+  --network-passphrase "Public Global Stellar Network ; September 2015"</pre>
+      </li>
+      <li>
+        <p>Make an account and fund it</p>
+        <pre tabindex="0">stellar keys generate alice
+stellar keys fund alice --network twin</pre>
+      </li>
+      <li>
+        <p>Ask mainnet’s XLM contract for its balance</p>
+        <pre tabindex="0">stellar contract invoke --network twin --source alice --send=no \
+  --id CAS3J7GYLGXMF6TDJBBYYSE3HQ6BBSMLNUQ34T6TZMYMW2EVH34XOWMA \
+  -- balance --id alice</pre>
+      </li>
+      <li>
+        <p>It answers</p>
+        <div>
+          <code class="answer">"100000000000"</code>
+          <p class="note">That’s 10,000 XLM, counted in stroops. It exists only on your copy.</p>
+        </div>
+      </li>
+    </ol>
+  </div></section>
+
+  <section id="safe" class="band"><div class="in">
+    <h2>Nothing you send to Twin reaches mainnet</h2>
+    <p>How close is the copy? On 15 December 2026, Twin replayed 969 mainnet
+      transactions and matched every one. It skipped another 31 because mainnet’s
+      records no longer say what they read.
+      <a href="https://github.com/0xdevcollins/stellar-twin#how-exact-is-it">See how it was checked</a>, and
+      <a href="https://github.com/0xdevcollins/stellar-twin#what-is-simulated-rather-than-real">what is simulated</a>.</p>
+  </div></section>
+</main>
+
+<footer class="band"><div class="in">
+  <nav aria-label="Footer">
+    <a href="https://github.com/0xdevcollins/stellar-twin">GitHub</a>
+    <a href="https://github.com/0xdevcollins/stellar-twin/blob/main/LICENSE">Apache-2.0</a>
+  </nav>
+  <p>“Stellar” is a trademark of the Stellar Development Foundation. Twin is
+    independent software, not affiliated with, sponsored or endorsed by the
+    Stellar Development Foundation.</p>
+</div></footer>
+
+<script>
+// The opening plays once: the dot on the i splits, and your half of it drops and
+// opens into the install command. The page is complete without this script.
+{
+  const $ = (id) => document.getElementById(id);
+  const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const wait = (seconds) => new Promise((done) => setTimeout(done, seconds * 1000));
+  const clamp = (x) => Math.min(1, Math.max(0, x));
+  const mix = (a, b, t) => a + (b - a) * t;
+  const easeOut = (t) => 1 - (1 - t) ** 3;
+  const easeInOut = (t) => (t < 0.5 ? 4 * t ** 3 : 1 - (2 - 2 * t) ** 3 / 2);
+  const overshoot = (t) => 1 + 2.4 * (t - 1) ** 3 + 1.4 * (t - 1) ** 2;
+
+  // The logo's symbol at any distance between its halves: one circle, then two
+  // joined by a neck that thins, then two circles.
+  const r = 17; // each circle
+  const R = 22; // the curve of the neck
+  const LOGO = 36.8; // the distance in the logo
+  const APART = 2 * Math.sqrt(r * r + 2 * r * R); // where the neck breaks
+  const DOT = { x: 123, y: 2.29, scale: 0.56 }; // the dot on the i, in the logo's units
+  const circle = (x, q = r) => `M${x - q} 0A${q} ${q} 0 1 1 ${x + q} 0A${q} ${q} 0 1 1 ${x - q} 0Z`;
+
+  function halves(distance) {
+    const h = distance / 2;
+    if (distance >= APART - 0.6) return [circle(-h), circle(h)];
+    const H = Math.sqrt((r + R) ** 2 - h * h);
+    const k = r / (r + R);
+    const [x, y] = [h - h * k, H * k]; // where a circle meets the neck
+    const neck = H - R;
+    const bend = Math.min(7, x * 0.85, neck * 0.8); // the wave in the seam
+    const edge = neck + R - Math.sqrt(R * R - bend * bend);
+    const arc = (q, large, sweep, ax, ay) => `A${q} ${q} 0 ${large} ${sweep} ${ax} ${ay}`;
+    return [
+      `M${bend} ${edge}${arc(R, 0, 0, -x, y)}${arc(r, 1, 1, -x, -y)}${arc(R, 0, 0, -bend, -edge)}` +
+        `C${-bend} ${0.3 * neck} ${bend} ${-0.3 * neck} ${bend} ${edge}Z`,
+      `M${-bend} ${-edge}${arc(R, 0, 0, x, -y)}${arc(r, 1, 1, x, y)}${arc(R, 0, 0, bend, edge)}` +
+        `C${bend} ${-0.3 * neck} ${-bend} ${0.3 * neck} ${-bend} ${-edge}Z`,
+    ];
+  }
+
+  // Mainnet's half stays on the i. Yours pulls away, up and to the left.
+  function drawDot(distance, size = 1) {
+    const { x, y, scale } = DOT;
+    $('dot').setAttribute('transform',
+      `translate(${x} ${y}) scale(${scale}) rotate(45) translate(${-distance / 2} 0)`);
+    if (distance < 1) {
+      $('dot').innerHTML = `<path d="${circle(0, r * size)}" fill="#fff"/>`;
+      return;
+    }
+    const [yours, mainnet] = halves(distance);
+    $('dot').innerHTML =
+      `<path d="${yours}" style="fill: var(--you); opacity: ${clamp(distance / 10)}"/>` +
+      `<path d="${mainnet}" fill="#fff"/>`;
+  }
+
+  const install = $('install');
+  const drop = $('drop');
+  const inside = [...install.children, $('links')];
+  let playing = 0; // a new animation stops the one before it
+
+  function animate(seconds, draw) {
+    const mine = playing;
+    return new Promise((done) => {
+      let start;
+      const step = (now) => {
+        if (playing !== mine) return;
+        start ??= now;
+        const t = clamp((now - start) / 1000 / seconds);
+        draw(t);
+        if (t < 1) requestAnimationFrame(step);
+        else done();
+      };
+      requestAnimationFrame(step);
+    });
+  }
+
+  function finish() {
+    playing++;
+    drawDot(0);
+    drop.style.visibility = 'hidden';
+    install.style.clipPath = '';
+    for (const el of inside) el.style.opacity = '';
+  }
+
+  async function open() {
+    const mine = ++playing;
+    await wait(0.7);
+    if (playing !== mine) return;
+    await animate(0.8, (t) => drawDot(LOGO * overshoot(t)));
+    await wait(0.55);
+    if (playing !== mine) return;
+    await animate(0.34, (t) => drawDot(mix(LOGO, APART, t * t)));
+
+    // From here your half is an HTML circle, so it can leave the logo.
+    const page = $('top').getBoundingClientRect();
+    const logo = $('logo').getBoundingClientRect();
+    const bar = install.getBoundingClientRect();
+    const view = $('logo').viewBox.baseVal;
+    const unit = logo.width / view.width;
+    const away = APART * DOT.scale * Math.SQRT1_2;
+    const size = drop.offsetWidth;
+    const from = {
+      x: logo.left - page.left + (DOT.x - view.x - away) * unit,
+      y: logo.top - page.top + (DOT.y - view.y - away) * unit,
+      scale: (2 * r * DOT.scale * unit) / size,
+    };
+    const to = { x: bar.left - page.left + bar.width / 2, y: bar.top - page.top + bar.height / 2 };
+    const hop = Math.min(90, from.y * 0.8);
+    drop.style.visibility = 'visible';
+    await animate(0.95, (t) => {
+      const x = mix(from.x, to.x, easeInOut(t));
+      const y = t < 0.36
+        ? from.y - hop * easeOut(t / 0.36)
+        : mix(from.y - hop, to.y, ((t - 0.36) / 0.64) ** 2);
+      const scale = mix(from.scale, 1, t);
+      const squash = t > 0.94 ? 1 + (0.22 * (t - 0.94)) / 0.06 : 1;
+      drop.style.transform =
+        `translate(${x - size / 2}px, ${y - size / 2}px) scale(${scale * squash}, ${scale / squash})`;
+      drawDot(0, 1 + 0.12 * Math.sin(t * 16) * (1 - t) ** 2);
+    });
+    drop.style.visibility = 'hidden';
+    const closed = (bar.width - size) / 2;
+    await animate(0.6, (t) => {
+      install.style.clipPath = `inset(0 ${closed * (1 - overshoot(t))}px round 99px)`;
+    });
+    inside.forEach((el, i) =>
+      el.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 350, delay: i * 70, fill: 'backwards' }));
+    finish();
+  }
+
+  if (!still) {
+    install.style.clipPath = 'inset(0 50% round 99px)';
+    for (const el of inside) el.style.opacity = 0;
+    open();
+    // Browsers pause animations on a page nobody sees. Show the command anyway.
+    setTimeout(() => { if (install.style.clipPath) finish(); }, 6000);
+  }
+
+  $('copy').onclick = async () => {
+    const label = $('copy').firstElementChild;
+    try {
+      await navigator.clipboard.writeText($('command').textContent);
+      label.textContent = 'Copied';
+    } catch {
+      getSelection().selectAllChildren($('command'));
+      label.textContent = 'Selected';
+    }
+    setTimeout(() => { label.textContent = 'Copy'; }, 1800);
+    if (still) return;
+    finish();
+    await animate(0.5, (t) => drawDot(LOGO * overshoot(t)));
+    await wait(0.5);
+    await animate(0.35, (t) => drawDot(LOGO * (1 - easeInOut(t))));
+    drawDot(0);
+  };
+}
+</script>
+</body>
+</html>

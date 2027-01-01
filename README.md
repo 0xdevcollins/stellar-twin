@@ -786,6 +786,8 @@ receipts/               the Blend liquidation as a bundle, replayed by the tests
 demo/                   the recorded forks that the demos run on
 examples/counter        a small contract for make deploy-demo
 scripts/                the demos, the installer, and checks against mainnet
+site/                   the landing page
+assets/logo/            the logo
 Makefile, Dockerfile    the commands above, and the images
 .github/workflows       runs the tests, publishes the web page, and builds the
                         downloads for each release
