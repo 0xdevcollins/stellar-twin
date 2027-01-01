@@ -33,7 +33,6 @@ use soroban_env_host::xdr::{
 };
 use soroban_env_host::DEFAULT_XDR_RW_LIMITS;
 use state::{Kept, MainnetCopy, Mark, MarkCounts, Overlay, Served, StoredEntry, View};
-use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 use upstream::{LedgerRecord, NetworkInfo, Upstream};
@@ -145,8 +144,8 @@ pub struct Twin {
     /// Saved states for twin_revert.
     snapshots: Mutex<cheats::Snapshots>,
     /// Accounts transactions may act as without their keys.
-    impersonating: RwLock<BTreeSet<AccountId>>,
-    /// The key Twin signs with for impersonated accounts: random per run.
+    impersonating: RwLock<impersonate::Actors>,
+    /// The key Twin signs with for those it impersonates: random per run.
     impersonation_key: ed25519_dalek::SigningKey,
     /// The key of friendbot's account: random per run.
     friendbot_key: Mutex<ed25519_dalek::SigningKey>,
@@ -253,7 +252,7 @@ impl Twin {
             modules: apply::modules::Modules::new()?,
             writer: Mutex::new(()),
             snapshots: Mutex::new(Default::default()),
-            impersonating: RwLock::new(BTreeSet::new()),
+            impersonating: RwLock::new(Default::default()),
             impersonation_key: random_key()?,
             friendbot_key: Mutex::new(random_key()?),
             dev_accounts: RwLock::new(Vec::new()),
@@ -344,7 +343,7 @@ impl Twin {
             close_time,
             base_fee: parent.base_fee,
             base_reserve: parent.base_reserve,
-            impersonating: &impersonating,
+            impersonating: &impersonating.accounts,
         };
         let checked = match apply::validate::check(&frame, &cx) {
             Ok(Ok(c)) => c,
@@ -360,7 +359,7 @@ impl Twin {
         };
         if let Some(why) = apply::realkeys::replayable(
             &frame,
-            &impersonating,
+            &impersonating.accounts,
             &self.copy,
             self.config.sequence_offset,
         )? {
@@ -407,8 +406,8 @@ impl Twin {
             hash,
             prng_seed: closed.prng_seed,
             impersonated: bundle::signers(&frame)
-                .intersection(&impersonating)
-                .cloned()
+                .iter()
+                .filter(|a| impersonating.contains(a))
                 .collect(),
         });
         Ok(SendOutcome::Pending { hash, latest })

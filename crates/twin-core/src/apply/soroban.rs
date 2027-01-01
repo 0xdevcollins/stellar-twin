@@ -11,7 +11,8 @@ use super::modules::Modules;
 use super::validate::diag_error;
 use super::working::{changes, ttl_entry, ttl_key, Working};
 use crate::chain::sha256;
-use crate::impersonate::Impersonation;
+use crate::cheats::instance_key;
+use crate::impersonate::{code_hash, Impersonation};
 use crate::network::Settings;
 use crate::platform::Instant;
 use crate::state::StoredEntry;
@@ -22,15 +23,16 @@ use soroban_env_host::budget::Budget;
 use soroban_env_host::e2e_invoke::{self, entry_size_for_rent, TtlLedgerEntryMeta};
 use soroban_env_host::fees::{compute_rent_fee, LedgerEntryRentChange};
 use soroban_env_host::xdr::{
-    AccountId, ContractDataDurability, ContractEvent, ContractEventBody, ContractEventType,
-    ContractEventV0, DiagnosticEvent, ExtendFootprintTtlOp, ExtendFootprintTtlResult,
-    ExtensionPoint, Hash, InvokeHostFunctionOp, InvokeHostFunctionResult,
+    AccountId, ContractCodeEntry, ContractDataDurability, ContractEvent, ContractEventBody,
+    ContractEventType, ContractEventV0, DiagnosticEvent, ExtendFootprintTtlOp,
+    ExtendFootprintTtlResult, ExtensionPoint, Hash, InvokeHostFunctionOp, InvokeHostFunctionResult,
     InvokeHostFunctionSuccessPreImage, LedgerEntry, LedgerEntryChange, LedgerEntryData, LedgerKey,
     OperationResult, OperationResultTr, ReadXdr, RestoreFootprintResult, ScBytes, ScError,
-    ScErrorCode, ScErrorType, ScString, ScSymbol, ScVal, SorobanTransactionData, WriteXdr,
+    ScErrorCode, ScErrorType, ScString, ScSymbol, ScVal, SorobanAuthorizationEntry,
+    SorobanTransactionData, WriteXdr,
 };
-use soroban_env_host::LedgerInfo;
-use std::collections::{HashMap, HashSet};
+use soroban_env_host::{LedgerInfo, ModuleCache};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// What an operation needs besides the state.
 pub struct OpContext<'a> {
@@ -479,6 +481,10 @@ fn invoke_inner(
         .iter()
         .map(|a| a.to_xdr(XDR_LIMITS))
         .collect::<Result<Vec<_>, _>>()?;
+    let modules = match cx.impersonation {
+        Some(imp) => acting_modules(cx, imp, &op.auth, &keys, &before)?,
+        None => None,
+    };
     let mut host_diag = Vec::new();
     let started = Instant::now();
     let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -495,7 +501,7 @@ fn invoke_inner(
             cx.prng_seed.to_vec(),
             &mut host_diag,
             Some(cx.recorder.hook()),
-            Some(cx.modules.cache()),
+            Some(modules.unwrap_or_else(|| cx.modules.cache())),
         )
     }));
     metrics.invoke_time_nsecs = started.elapsed().as_nanos() as u64;
@@ -576,6 +582,40 @@ fn invoke_inner(
         return invoke_failed(R::ResourceLimitExceeded);
     }
     invoke_failed(R::Trapped)
+}
+
+/// The compiled contracts for a call that impersonated contracts authorize.
+/// None if none does.
+fn acting_modules(
+    cx: &OpContext,
+    imp: &Impersonation,
+    auth: &[SorobanAuthorizationEntry],
+    keys: &[LedgerKey],
+    before: &[Option<StoredEntry>],
+) -> Result<Option<ModuleCache>> {
+    // A contract the footprint leaves out, or that cannot authorize, is for
+    // the host to report.
+    let acting: BTreeSet<Hash> = imp
+        .contracts_in(auth)
+        .iter()
+        .filter_map(|contract| {
+            let at = keys.iter().position(|k| *k == instance_key(contract))?;
+            code_hash(contract, before[at].as_ref().map(|e| &*e.entry)).ok()
+        })
+        .collect();
+    if acting.is_empty() {
+        return Ok(None);
+    }
+    let codes: Vec<&ContractCodeEntry> = before
+        .iter()
+        .flatten()
+        .filter(|e| e.live_until >= Some(cx.ledger_info.sequence_number))
+        .filter_map(|e| match &e.entry.data {
+            LedgerEntryData::ContractCode(code) => Some(code),
+            _ => None,
+        })
+        .collect();
+    Modules::acting(imp, &codes, &acting, cx.ledger_info.protocol_version).map(Some)
 }
 
 #[allow(clippy::too_many_arguments)]

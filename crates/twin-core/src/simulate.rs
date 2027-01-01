@@ -6,7 +6,8 @@
 //! for the same state. Simulation itself is soroban-simulation 30.0.1, the
 //! crate Stellar RPC calls.
 
-use crate::impersonate::Impersonation;
+use crate::cheats::instance_key;
+use crate::impersonate::{code_hash, Impersonation};
 use crate::platform::on_deep_stack;
 use crate::state::View;
 use crate::Twin;
@@ -17,9 +18,10 @@ use sha2::{Digest, Sha256};
 use soroban_env_host::e2e_invoke::RecordingInvocationAuthMode;
 use soroban_env_host::storage::{EntryWithLiveUntil, SnapshotSource};
 use soroban_env_host::xdr::{
-    AccountId, FeeBumpTransactionInnerTx, HostFunction, LedgerFootprint, LedgerKey, Memo,
-    MuxedAccount, Operation, OperationBody, PublicKey, ReadXdr, SorobanTransactionData,
-    TransactionEnvelope, TransactionExt, WriteXdr,
+    AccountId, FeeBumpTransactionInnerTx, Hash, HostFunction, LedgerEntry, LedgerEntryData,
+    LedgerFootprint, LedgerKey, Memo, MuxedAccount, Operation, OperationBody, PublicKey, ReadXdr,
+    SorobanAuthorizationEntry, SorobanTransactionData, TransactionEnvelope, TransactionExt,
+    WriteXdr,
 };
 use soroban_env_host::HostError;
 use soroban_env_host::{LedgerInfo, DEFAULT_XDR_RW_LIMITS};
@@ -28,6 +30,7 @@ use soroban_simulation::simulation::{
     InvokeHostFunctionSimulationResult, SimulationAdjustmentConfig,
 };
 use soroban_simulation::{AutoRestoringSnapshotSource, NetworkConfig};
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -180,45 +183,75 @@ fn run(twin: &Twin, params: &SimulateParams) -> Result<Value> {
                 .instructions
                 .additive_factor
                 .max(u32::try_from(leeway)?);
-            // Enforcing auth for an impersonated account: Twin signs its
-            // entries and shows the host its signer, as sendTransaction does.
-            let mut source: Rc<dyn SnapshotSource> = view.clone();
-            let mut entries = op.auth.to_vec();
-            let mut signer: Option<Impersonation> = None;
-            if let (Some(AuthMode::Enforce), Some(imp)) = (auth_mode, twin.impersonation()) {
-                if let Some(signed) = imp.sign(twin.network_id(), ledger.sequence, &op.auth)? {
-                    entries = signed;
-                    source = Rc::new(Impersonated {
-                        view: view.clone(),
-                        imp: imp.clone(),
-                    });
-                    signer = Some(imp);
-                }
-            }
-            let mode = match auth_mode.unwrap_or(AuthMode::Record) {
-                AuthMode::Enforce => RecordingInvocationAuthMode::Enforcing(entries),
-                AuthMode::Record => {
-                    RecordingInvocationAuthMode::recording(true, params.use_upgraded_auth)
-                }
-                AuthMode::RecordAllowNonroot => {
-                    RecordingInvocationAuthMode::recording(false, params.use_upgraded_auth)
+            let simulate = |source: Rc<dyn SnapshotSource>, mode| {
+                let result = simulate_invoke_host_function_op(
+                    source,
+                    &network_config,
+                    &adjustment,
+                    &ledger_info,
+                    op.host_function.clone(),
+                    mode,
+                    &input.source,
+                    prng_seed(&params.transaction, ledger.sequence),
+                    true,
+                );
+                match storage_error(&view, ledger.sequence) {
+                    Some(e) => Err(e),
+                    None => result,
                 }
             };
-            let result = simulate_invoke_host_function_op(
-                source.clone(),
-                &network_config,
-                &adjustment,
-                &ledger_info,
-                op.host_function,
-                mode,
-                &input.source,
-                prng_seed(&params.transaction, ledger.sequence),
-                true,
-            );
-            if let Some(e) = storage_error(&view, ledger.sequence) {
-                return Err(e);
-            }
-            let result = result?;
+            let imp = twin.impersonation();
+            // Enforcing auth for those impersonated: Twin signs their entries
+            // and shows the host what accepts them, as sendTransaction does.
+            let signed_by_twin = |entries: &[SorobanAuthorizationEntry]| -> Result<Option<_>> {
+                let Some(imp) = &imp else { return Ok(None) };
+                let Some(signed) = imp.sign(twin.network_id(), ledger.sequence, entries)? else {
+                    return Ok(None);
+                };
+                let source = Impersonated::new(view.clone(), imp.clone(), entries)?;
+                Ok(Some((
+                    Rc::new(source),
+                    RecordingInvocationAuthMode::Enforcing(signed),
+                )))
+            };
+            let mut signer: Option<&Impersonation> = None;
+            let result = match auth_mode.unwrap_or(AuthMode::Record) {
+                AuthMode::Enforce => match signed_by_twin(&op.auth)? {
+                    Some((source, mode)) => {
+                        signer = imp.as_ref();
+                        simulate(source, mode)?
+                    }
+                    None => simulate(
+                        view.clone(),
+                        RecordingInvocationAuthMode::Enforcing(op.auth.to_vec()),
+                    )?,
+                },
+                record => {
+                    let root_only = matches!(record, AuthMode::Record);
+                    let recorded = simulate(
+                        view.clone(),
+                        RecordingInvocationAuthMode::recording(root_only, params.use_upgraded_auth),
+                    )?;
+                    // Recording counts nothing for a contract's check of its
+                    // own, so what it returns would not be enough to send.
+                    let checked_by_twin = imp.as_ref().is_some_and(|imp| {
+                        recorded.invoke_result.is_ok()
+                            && !imp.contracts_in(&recorded.auth).is_empty()
+                            && imp.covers_all(&recorded.auth)
+                    });
+                    match checked_by_twin.then(|| signed_by_twin(&recorded.auth)) {
+                        Some(signed) => {
+                            let (source, mode) = signed?.expect("Twin signs these");
+                            signer = imp.as_ref();
+                            InvokeHostFunctionSimulationResult {
+                                auth: recorded.auth,
+                                ..simulate(source, mode)?
+                            }
+                        }
+                        None => recorded,
+                    }
+                }
+            };
             if let Err(e) = &result.invoke_result {
                 out.insert("error".into(), json!(format!("HostError: {:?}", e.error)));
             }
@@ -256,7 +289,7 @@ fn run(twin: &Twin, params: &SimulateParams) -> Result<Value> {
                     Ok(match e {
                         Some(e) => {
                             let mut e = e.clone();
-                            if let Some(imp) = &signer {
+                            if let Some(imp) = signer {
                                 imp.strip(&mut e);
                             }
                             json!(e.to_xdr_base64(DEFAULT_XDR_RW_LIMITS)?)
@@ -491,19 +524,54 @@ fn prng_seed(envelope: &str, ledger: u32) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-/// The state as the host sees it in a call for an impersonated account:
-/// the account carries Twin's signer (crate::impersonate).
+/// The state as the host sees it in a call for those impersonated: an
+/// account carries Twin's signer, and a contract's code accepts Twin's
+/// signature (crate::impersonate).
 struct Impersonated {
     view: Rc<View>,
     imp: Impersonation,
+    /// The code of each impersonated contract that `entries` name.
+    acting: BTreeSet<Hash>,
+}
+
+impl Impersonated {
+    fn new(
+        view: Rc<View>,
+        imp: Impersonation,
+        entries: &[SorobanAuthorizationEntry],
+    ) -> Result<Self> {
+        let contracts: Vec<_> = imp.contracts_in(entries).into_iter().collect();
+        let keys: Vec<LedgerKey> = contracts.iter().map(instance_key).collect();
+        let found = view.get_many(&keys)?;
+        let acting = contracts
+            .iter()
+            .zip(found)
+            .map(|(c, e)| code_hash(c, e.as_ref().map(|e| &*e.entry)))
+            .collect::<Result<_>>()?;
+        Ok(Self { view, imp, acting })
+    }
+
+    fn shown(&self, entry: &LedgerEntry) -> Result<Option<LedgerEntry>> {
+        match &entry.data {
+            LedgerEntryData::ContractCode(code) if self.acting.contains(&code.hash) => {
+                let mut code = code.clone();
+                code.code = self.imp.accepting(&code.code)?.try_into()?;
+                Ok(Some(LedgerEntry {
+                    data: LedgerEntryData::ContractCode(code),
+                    ..entry.clone()
+                }))
+            }
+            _ => self.imp.with_signer(entry),
+        }
+    }
 }
 
 impl SnapshotSource for Impersonated {
     fn get(&self, key: &Rc<LedgerKey>) -> Result<Option<EntryWithLiveUntil>, HostError> {
         let found = SnapshotSource::get(self.view.as_ref(), key)?;
         Ok(found.map(|(entry, live_until)| {
-            match self.imp.with_signer(&entry) {
-                Ok(Some(injected)) => (Rc::new(injected), live_until),
+            match self.shown(&entry) {
+                Ok(Some(shown)) => (Rc::new(shown), live_until),
                 // A full account keeps its signers; the host then reports
                 // the failed signature check.
                 _ => (entry, live_until),

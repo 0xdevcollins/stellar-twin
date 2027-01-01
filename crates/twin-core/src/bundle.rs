@@ -7,15 +7,15 @@
 //!
 //! Transactions are stored without their signatures, so no one can submit
 //! them to mainnet. A replay therefore takes every account that had to sign
-//! as having done so. For that reason a bundle says which accounts Twin was
-//! impersonating: they had not.
+//! as having done so. For that reason a bundle says which accounts and
+//! contracts Twin was impersonating: they had not.
 
 use crate::apply::frame::Frame;
 use crate::apply::modules::Modules;
 use crate::apply::{self, validate, Closing, Placement};
 use crate::chain::{self, sha256};
 use crate::follow::expires_unseen;
-use crate::impersonate::Impersonation;
+use crate::impersonate::{Actor, Actors, Impersonation};
 use crate::network::Settings;
 use crate::state::{describe_key, MainnetCopy, Mark, Overlay, StoredEntry, View};
 use crate::{Twin, XDR_LIMITS};
@@ -23,7 +23,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use soroban_env_host::xdr::{
-    AccountId, FeeBumpTransactionInnerTx, LedgerCloseMeta, LedgerEntry, LedgerHeader, LedgerKey,
+    ContractId, FeeBumpTransactionInnerTx, LedgerCloseMeta, LedgerEntry, LedgerHeader, LedgerKey,
     OperationBody, Preconditions, ReadXdr, ScAddress, ScVal, SorobanCredentials, Transaction,
     TransactionEnvelope, TransactionMeta, TransactionResultMetaV1, VecM, WriteXdr,
 };
@@ -37,8 +37,8 @@ pub(crate) enum Event {
         hash: [u8; 32],
         /// None for a classic transaction, which has no random numbers.
         prng_seed: Option<[u8; 32]>,
-        /// The accounts it needed that Twin was impersonating.
-        impersonated: Vec<AccountId>,
+        /// The accounts and contracts it needed that Twin was impersonating.
+        impersonated: Actors,
     },
     /// Entries written by friendbot, cheat methods or Twin's own set-up.
     Write(Vec<(LedgerKey, Option<StoredEntry>)>),
@@ -109,7 +109,7 @@ pub enum Step {
         /// The seed of the host's random numbers, hex.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         prng_seed: Option<String>,
-        /// Accounts that acted without their signature.
+        /// Accounts and contracts that acted without their signature.
         impersonated: Vec<String>,
     },
     /// Entries changed directly, not by a transaction.
@@ -198,7 +198,7 @@ impl Bundle {
                     size,
                     close_time,
                     prng_seed,
-                    ..
+                    impersonated,
                 } => {
                     let envelope = TransactionEnvelope::from_xdr_base64(envelope, XDR_LIMITS)
                         .context("decoding a transaction")?;
@@ -210,7 +210,7 @@ impl Bundle {
                         .with_sequence_offset(offset);
                     view.record_reads();
                     let settings = Settings::load(&view)?;
-                    let signers = signers(&frame);
+                    let signers = replayed_signers(&frame, impersonated)?;
                     let cx = validate::Context {
                         view: &view,
                         settings: &settings,
@@ -218,7 +218,7 @@ impl Bundle {
                         close_time: *close_time,
                         base_fee: header.base_fee,
                         base_reserve: header.base_reserve,
-                        impersonating: &signers,
+                        impersonating: &signers.accounts,
                     };
                     let checked = match validate::check(&frame, &cx) {
                         Ok(Ok(checked)) => checked,
@@ -228,7 +228,7 @@ impl Bundle {
                         ),
                         Err(e) => return Err(view.take_failure().unwrap_or(e)),
                     };
-                    let impersonation = Impersonation::new(crate::random_key()?, signers.clone());
+                    let impersonation = Impersonation::new(crate::random_key()?, signers);
                     let seed = prng_seed.as_deref().map(bytes32).transpose()?;
                     let closed = apply::apply(
                         &frame,
@@ -301,7 +301,7 @@ impl Bundle {
 
 /// What a rehearsal assumed, beyond what its transactions say.
 pub struct Assumptions {
-    /// Accounts that acted without their signature.
+    /// Accounts and contracts that acted without their signature.
     pub impersonated: BTreeSet<String>,
     /// Entries written directly, not by a transaction.
     pub written: Vec<String>,
@@ -322,7 +322,7 @@ pub struct Replay {
 }
 
 impl Recorded {
-    fn of(key: &LedgerKey, stored: Option<&StoredEntry>) -> Result<Self> {
+    pub(crate) fn of(key: &LedgerKey, stored: Option<&StoredEntry>) -> Result<Self> {
         Ok(Self {
             key: key.to_xdr_base64(XDR_LIMITS)?,
             entry: stored
@@ -440,7 +440,7 @@ impl Twin {
                         .ok_or_else(|| anyhow!("internal error: a transaction is missing"))?;
                     let envelope = TransactionEnvelope::from_xdr(&tx.envelope, XDR_LIMITS)?;
                     let frame = Frame::new(envelope.clone(), self.network_id)?;
-                    let unsigned = without_signatures(envelope)
+                    let unsigned = without_signatures(envelope, &impersonated.contracts)
                         .with_context(|| format!("transaction {}", hex::encode(hash)))?;
                     transactions.push(Step::Transaction {
                         hash: hex::encode(hash),
@@ -518,11 +518,12 @@ impl Twin {
     }
 }
 
-/// The accounts whose signatures a transaction needs.
-pub(crate) fn signers(frame: &Frame) -> BTreeSet<AccountId> {
-    let mut accounts = BTreeSet::from([frame.source(), frame.fee_source()]);
+/// The accounts and contracts whose authorization a transaction needs.
+pub(crate) fn signers(frame: &Frame) -> Actors {
+    let mut actors = Actors::default();
+    actors.accounts.extend([frame.source(), frame.fee_source()]);
     for op in frame.operations() {
-        accounts.insert(frame.op_source(op));
+        actors.accounts.insert(frame.op_source(op));
         let OperationBody::InvokeHostFunction(call) = &op.body else {
             continue;
         };
@@ -532,25 +533,44 @@ pub(crate) fn signers(frame: &Frame) -> BTreeSet<AccountId> {
                 SorobanCredentials::Address(c) | SorobanCredentials::AddressV2(c) => c,
                 SorobanCredentials::AddressWithDelegates(c) => &c.address_credentials,
             };
-            if let ScAddress::Account(id) = &credentials.address {
-                accounts.insert(id.clone());
-            }
+            match &credentials.address {
+                ScAddress::Account(a) => actors.insert(Actor::Account(a.clone())),
+                ScAddress::Contract(c) => actors.insert(Actor::Contract(c.clone())),
+                _ => continue,
+            };
         }
     }
-    accounts
+    actors
+}
+
+/// Who a replay acts as: every account that had to sign, as a bundle holds no
+/// signatures, and only those contracts that Twin was impersonating.
+fn replayed_signers(frame: &Frame, impersonated: &[String]) -> Result<Actors> {
+    let impersonated = impersonated
+        .iter()
+        .map(|a| a.parse())
+        .collect::<Result<Actors>>()
+        .context("reading who a transaction acted as")?;
+    Ok(Actors {
+        accounts: signers(frame).accounts,
+        contracts: impersonated.contracts,
+    })
 }
 
 /// The envelope with every signature removed, if it can be replayed so.
-fn without_signatures(envelope: TransactionEnvelope) -> Result<TransactionEnvelope> {
+fn without_signatures(
+    envelope: TransactionEnvelope,
+    impersonated: &BTreeSet<ContractId>,
+) -> Result<TransactionEnvelope> {
     Ok(match envelope {
         TransactionEnvelope::Tx(mut e) => {
-            strip(&mut e.tx)?;
+            strip(&mut e.tx, impersonated)?;
             e.signatures = VecM::default();
             TransactionEnvelope::Tx(e)
         }
         TransactionEnvelope::TxFeeBump(mut e) => {
             let FeeBumpTransactionInnerTx::Tx(inner) = &mut e.tx.inner_tx;
-            strip(&mut inner.tx)?;
+            strip(&mut inner.tx, impersonated)?;
             inner.signatures = VecM::default();
             e.signatures = VecM::default();
             TransactionEnvelope::TxFeeBump(e)
@@ -559,7 +579,7 @@ fn without_signatures(envelope: TransactionEnvelope) -> Result<TransactionEnvelo
     })
 }
 
-fn strip(tx: &mut Transaction) -> Result<()> {
+fn strip(tx: &mut Transaction, impersonated: &BTreeSet<ContractId>) -> Result<()> {
     if matches!(&tx.cond, Preconditions::V2(c) if !c.extra_signers.is_empty()) {
         bail!("it names extra signers, and bundles hold no signatures to satisfy them");
     }
@@ -577,7 +597,12 @@ fn strip(tx: &mut Transaction) -> Result<()> {
                     bail!("a delegate signs for an account in it, which bundles do not support yet")
                 }
             };
-            if !matches!(credentials.address, ScAddress::Account(_)) {
+            let replayable = match &credentials.address {
+                ScAddress::Account(_) => true,
+                ScAddress::Contract(c) => impersonated.contains(c),
+                _ => false,
+            };
+            if !replayable {
                 bail!(
                     "the contract {} authorizes it and checks signatures itself, which a bundle \
                      does not hold",
@@ -671,7 +696,7 @@ fn compare(then: Option<&StoredEntry>, now: Option<&StoredEntry>, fork: u32) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use soroban_env_host::xdr::{LedgerEntryData, LedgerEntryExt};
+    use soroban_env_host::xdr::{AccountId, LedgerEntryData, LedgerEntryExt};
     use std::str::FromStr;
 
     fn entry(balance: i64, modified: u32) -> StoredEntry {

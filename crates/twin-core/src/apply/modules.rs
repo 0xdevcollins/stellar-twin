@@ -9,10 +9,13 @@
 //! not in the cache, so the host compiles it and charges for it, as on
 //! mainnet.
 
-use anyhow::Result;
+use crate::impersonate::Impersonation;
+use anyhow::{anyhow, Result};
 use soroban_env_host::budget::{AsBudget, Budget};
-use soroban_env_host::xdr::{ContractCostParams, Hash};
+use soroban_env_host::vm::{ParsedModule, VersionedContractCodeCostInputs};
+use soroban_env_host::xdr::{ContractCodeEntry, ContractCostParams, Hash};
 use soroban_env_host::{CompilationContext, Error, ErrorHandler, HostError, ModuleCache, Val};
+use std::collections::BTreeSet;
 
 /// A context to compile in, with a budget of its own that never runs out.
 #[derive(Clone)]
@@ -74,6 +77,38 @@ impl Modules {
                 .cache
                 .parse_and_cache_module_simple(&compiler, protocol, wasm);
         }
+    }
+
+    /// A cache for one call only, of `codes`, in which Twin can act as the
+    /// contracts that run a code in `acting` (crate::impersonate). A call is
+    /// charged for the code each contract really has.
+    pub fn acting(
+        imp: &Impersonation,
+        codes: &[&ContractCodeEntry],
+        acting: &BTreeSet<Hash>,
+        protocol: u32,
+    ) -> Result<ModuleCache> {
+        let modules = Self::new()?;
+        for code in codes {
+            if !acting.contains(&code.hash) {
+                modules.ensure(&code.hash, &code.code, protocol);
+                continue;
+            }
+            let compiler = Compiler::new()?;
+            let patched = imp.accepting(&code.code)?;
+            ParsedModule::extract_refined_contract_cost_inputs(&compiler, &code.code)
+                .and_then(|cost| {
+                    modules.cache.parse_and_cache_module(
+                        &compiler,
+                        protocol,
+                        &code.hash,
+                        &patched,
+                        VersionedContractCodeCostInputs::V1(cost),
+                    )
+                })
+                .map_err(|e| anyhow!("compiling a contract that Twin acts as: {:?}", e.error))?;
+        }
+        Ok(modules.cache)
     }
 
     /// The cache to hand the host. It shares the compiled modules.
