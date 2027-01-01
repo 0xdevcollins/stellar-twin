@@ -82,6 +82,8 @@ export interface TwinInfo {
   /** The file that keeps the whole Twin, if it was started with one. */
   state: string | null;
   offline: boolean;
+  /** The Horizon that lists offers for order books; null if there is none. */
+  horizon: string | null;
   networkPassphrase: string;
   protocolVersion: number;
   hostProtocolVersion: number;
@@ -332,7 +334,9 @@ export class Twin {
 
   /**
    * Accepts transactions and contract authorizations from this account without
-   * its signature. `revert` does not undo this; `stopImpersonating` does.
+   * its signature, and contract authorizations from this contract (`C...`)
+   * without what its own code would ask for. `revert` does not undo this;
+   * `stopImpersonating` does.
    */
   impersonate(account: AddressLike): Promise<Impersonation> {
     return this.rpc("twin_impersonate", { address: strkey(account) });

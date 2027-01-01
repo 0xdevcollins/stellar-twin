@@ -20,8 +20,9 @@ make demo
 runs a price crash and a Blend liquidation on real mainnet state, recorded on
 15 December 2026, without a connection to mainnet (see "How to run").
 
-How close is it to mainnet? That day Twin replayed 969 mainnet transactions, and
-all 969 matched mainnet's own record, fees included. Another 31 were skipped.
+How close is it to mainnet? On 1 January 2027 Twin replayed 843 mainnet
+transactions, and all 843 matched mainnet's own record, fees included. Another 157
+were skipped, because mainnet's records do not say all that they read.
 `twin conformance --count 50` runs the same check on recent transactions.
 
 A receipt for the same liquidation, run on an earlier fork, is on Stellar testnet
@@ -40,13 +41,16 @@ contracts and balances before they send it.
 |---|---|---|---|
 | A lending or risk team | Who can be liquidated if a price falls, and does the liquidation work? | Post a lower price through the real oracle, read every loan again, and liquidate one through the protocol's own contracts | [The web page](https://0xdevcollins.github.io/stellar-twin/), or `make demo` |
 | A team about to upgrade a contract | What breaks in the contracts that rely on mine? | Act as the real admin account, apply the upgrade, call the contracts around it, then undo it | `make upgrade-demo` |
-| A developer of an app, wallet or script | Does my code work with mainnet's contracts and tokens? | Point the Stellar CLI or JS SDK at Twin, give a test account any balance, and run it | `make deploy-demo`, and the test in [`js/README.md`](js/README.md#example) |
+| A team with an emergency stop | Does our pause work, and can users still leave? | Act as the real admin, even one that is a contract, pause the protocol, try what users would do, then undo it | `make pause-demo` |
+| A developer of an app, wallet or script | Does my code work with mainnet's contracts, tokens and order books? | Point the Stellar CLI or JS SDK at Twin, give a test account any balance, and run it | `make deploy-demo`, and the test in [`js/README.md`](js/README.md#example) |
 | A reviewer of a proposed change | Did it really do what they say? | Replay the author's rehearsal and compare every result | `make verify` |
 
-`make demo` and `make upgrade-demo` run offline, on recorded mainnet state. In
-the second, the upgrade of Blend's price oracle names the wrong code. The
-transaction succeeds, so nothing looks wrong, but Blend's main pool no longer
-gets a price for XLM and a borrower cannot take out collateral.
+`make demo`, `make upgrade-demo` and `make pause-demo` run offline, on recorded
+mainnet state. In the second, the upgrade of Blend's price oracle names the wrong
+code. The transaction succeeds, so nothing looks wrong, but Blend's main pool no
+longer gets a price for XLM and a borrower cannot take out collateral. In the
+third, Twin acts as the admin of Blend's main pool, which is a contract, and
+pauses it: new deposits fail, and a user can still take their XLM out.
 
 Lending teams have a list to work from. The Stellar Development Foundation's
 [DeFi security standards](https://stellar.org/blog/ecosystem/stellar-defi-security-standards-and-best-practices)
@@ -58,11 +62,9 @@ ask them for checks that Twin can run on mainnet's own state:
 | Liquidation simulations | The same demo runs a liquidation through Blend's own contracts |
 | Oracle manipulation modeling | `twin_impersonate` the oracle's admin and post a wrong price through the oracle's own contract, as the demo does |
 | A parameter-change review process | Make the change on a Twin first, then post a receipt that reviewers can replay |
-| Rehearsed procedures for emergency action | Practise it as the real admin, then undo it with `twin_revert`, as `make upgrade-demo` does |
+| Rehearsed procedures for emergency action | Practise it as the real admin, then undo it with `twin_revert`, as `make pause-demo` does |
 
-Twin can act as an admin that is an account (`G...`), not yet as one that is a
-contract (`C...`), which the admin of Blend's main pool is. Twin helps with these
-checks. It is not an audit.
+Twin helps with these checks. It is not an audit.
 
 ## Where to check each claim
 
@@ -70,10 +72,12 @@ checks. It is not an audit.
 |---|---|
 | It works: a price crash, a liquidation, its trace and an undo, in one command | `make demo` |
 | It shows what an upgrade breaks before mainnet does | `make upgrade-demo` |
+| It can act as an admin that is a contract | `make pause-demo` |
+| It trades on mainnet's order books | `make deploy-demo`, which sells XLM for USDC, and `scripts/check-books.py`, which compares trades with Horizon's prices |
 | You can see how sure it is: every entry carries a mark, and someone else can repeat a rehearsal | `twin_info` at the end of the demo, then `make verify` |
 | It is useful: it runs checks that SDF's security standards ask for | The table above |
 | It finds real risk: one account owes 99.3% of Blend's main pool, and a 60% fall in XLM lets anyone liquidate it and 46 other loans, of 95 | [The web page](https://0xdevcollins.github.io/stellar-twin/), and `make test-web`, which counts all 95 again |
-| It behaves like mainnet for the operations it applies | `make test`, then `twin conformance --count 50` and the [full report](conformance/2026-12-15.json) |
+| It behaves like mainnet for the operations it applies | `make test`, then `twin conformance --count 50` and the [full report](conformance/2027-01-01.json) |
 
 ## What works
 
@@ -87,13 +91,15 @@ today:
   `getVersionInfo`, `getLatestLedger`, `getLedgerEntries`,
   `simulateTransaction`, `sendTransaction`, `getTransaction`,
   `getTransactions`, `getLedgers`, `getEvents` and `getFeeStats`.
-- `sendTransaction` applies Soroban transactions (InvokeHostFunction,
-  ExtendFootprintTTL, RestoreFootprint) and the classic operations
-  CreateAccount, Payment and ChangeTrust, plain or fee-bumped, the way
+- `sendTransaction` applies every Stellar operation, plain or fee-bumped:
+  contract calls, and classic ones such as payments, offers, path payments,
+  liquidity pools, claimable balances and sponsorships. It works the way
   stellar-core 30 does: the same checks in the same order, signatures and
   thresholds, sequence numbers, fees from the network's on-chain settings,
   refunds, fee events, and v4 meta. Each transaction closes a new ledger, so
   `stellar contract deploy` and `stellar contract invoke` work unchanged.
+- Offers and path payments trade with the offers that were on mainnet's order
+  books at the fork (see "Order books").
 - History reads serve Twin's own ledgers after the fork and pass through to
   mainnet for ledgers at or before it.
 - Replay guards, so nothing done on Twin can be replayed on mainnet (see
@@ -110,16 +116,17 @@ today:
 - Rehearsal receipts: `twin receipt` saves what you did on a Twin as a bundle
   anyone can replay, and `twin verify` checks one (see "Receipts").
 - Cheat methods (`twin_*`, below): set any balance, token holding, contract
-  storage, ledger entry or contract code; act as any account without its
-  keys; mine ledgers and move time forward (TTLs expire as they would);
+  storage, ledger entry or contract code; act as any account or contract
+  without its keys; mine ledgers and move time forward (TTLs expire as they would);
   snapshot and revert.
 - `twin_trace`: the call tree of any transaction Twin applied, with
   arguments, return values, events, auth, CPU and memory per call, and the
   fee breakdown. Open `/trace` on a running Twin to browse them.
-- `--cache <file>` keeps a fork in a file, to continue it later or share it,
-  and `--offline` runs from that file alone.
+- `--cache <file>` keeps a fork in a file, to continue it later or share it.
+  `--state <file>` also keeps what you did on it, so a Twin continues where it
+  stopped. `--offline` runs from either file alone.
 - Twin's engine also runs inside a web page. `./scripts/build-wasm.sh` builds it
-  as WebAssembly into `target/web-engine/`, about 1.4 MB with gzip. Each visitor
+  as WebAssembly into `target/web-engine/`, about 1.5 MB with gzip. Each visitor
   gets a private, offline copy of a recorded fork, which answers the same
   JSON-RPC methods with the same code.
 - [A web page](https://0xdevcollins.github.io/stellar-twin/) built on that engine: drop the price of XLM on a copy
@@ -129,9 +136,8 @@ today:
 - `js/`: a typed client for the `twin_*` methods and a test fixture that
   starts a Twin, tested with the unmodified Stellar JS SDK 17.4.0.
 
-Not there yet: what you do on a Twin is gone when it stops (`--cache` keeps
-what Twin copied from mainnet, not your own transactions). And it applies three
-of the classic operations, not all of them.
+Not there yet: the web page runs on a recorded fork, not on live mainnet, and
+nobody outside the team uses Twin yet.
 
 ## How to run
 
@@ -165,8 +171,9 @@ The demo runs on a fork of mainnet recorded in `demo/mainnet.json.gz`:
 `make demo PAUSE=1` waits after the liquidation, so you can open
 http://127.0.0.1:8000/trace and look through it in a browser.
 
-`make upgrade-demo` is a second demo, on the same recorded fork and with the same
-needs: the upgrade described under "Who it is for".
+`make upgrade-demo` and `make pause-demo` are the upgrade and the pause described
+under "Who it is for". They have the same needs, and run offline too. The second
+uses a fork recorded on 1 January 2027.
 
 `make demo-live` runs `make demo`'s steps on a new fork, at mainnet's latest ledger.
 It takes under two minutes and needs internet access to
@@ -179,14 +186,16 @@ The other demos and checks, which need that access too:
 - `make deploy-demo` forks mainnet, funds a new account with Twin's friendbot,
   and uses the Stellar CLI to deploy a small contract (`examples/counter`) and
   call it. It sends 5 XLM to a real mainnet account through mainnet's own XLM
-  contract and 1 XLM as a classic payment, shows Twin refusing an operation it
-  does not apply yet, and reads the results back with `getTransactions`,
+  contract and 1 XLM as a classic payment, sells 100 XLM for USDC to the offers
+  on mainnet's order book, and reads the results back with `getTransactions`,
   `getEvents` and `getFeeStats`. It also needs the wasm target
-  (`rustup target add wasm32v1-none`).
+  (`rustup target add wasm32v1-none`) and access to `horizon.stellar.org`.
 - `make verify` checks receipt 1 against testnet and mainnet, and replays it
   (see "Receipts").
 - `./scripts/compare-demo.sh` runs mainnet contracts through Twin and compares
   Twin's simulations with mainnet's, field by field.
+- `./scripts/check-books.py`, run right after `twin fork mainnet`, makes trades on
+  Twin and compares them with what Horizon says they give.
 
 The demos use a temporary Stellar CLI config, so your own networks and keys are
 untouched. If port 8000 is taken, add `TWIN_PORT=8010`, as in
@@ -234,6 +243,10 @@ against the release's checksums, and puts it in `~/.local/bin`. Set
 certificate, so a Mac blocks one that you download with a browser; the script's
 runs.
 
+The latest release, v0.1.0, is older than this page. It does not have order books
+and most classic operations, `--state`, or acting as a contract. For those, build
+Twin as below.
+
 Or build it, with Rust 1.91 or later. Then type `./target/release/twin` in place
 of `twin`:
 
@@ -280,11 +293,13 @@ anyone who reaches a Twin can change its state.
 |---|---|---|
 | `NETWORK` | `mainnet` | `mainnet` or `testnet` |
 | `--rpc <url>` | a public endpoint | The Stellar RPC to fork from (also `TWIN_RPC`) |
+| `--horizon <url>` | the network's public one | The Horizon to read from which offers are on the order books (also `TWIN_HORIZON`; see "Order books"). Used only when a transaction trades on one |
 | `--host <ip>` | `127.0.0.1` | Address to listen on. The `twin_*` methods have no authentication, so keep this local. |
 | `--port <n>` | `8000` | Port to listen on. Twin refuses a port something else already answers on. |
 | `--strict` | off | Refuse to serve entries Twin cannot prove are exact at the fork ledger |
 | `--cache <file>` | none | Keep what Twin copies from the network in this file, or continue the fork it holds (see "Keeping a fork") |
-| `--offline` | off | Never use the network: serve only what the `--cache` file holds |
+| `--state <file>` | none | Also keep what you do on the Twin, and continue where it stopped (see "Keeping a fork") |
+| `--offline` | off | Never use the network: serve only what the `--cache` or `--state` file holds |
 | `--no-follow` | off | Do not read the ledgers mainnet closes after the fork. Saves bandwidth, but entries mainnet changes are then served as they are when read, marked `unverified` |
 | `--allow-origin <origin>` | none | Also answer web pages from this site, or `*` for any. Pages on localhost are always answered; Twin refuses other sites, since a browser would let them call it |
 | `--allow-real-keys` | off | Accept transactions signed by keys that control mainnet accounts (see below) |
@@ -305,7 +320,21 @@ network, with its mark, and Twin saves it as it copies more. Started again with
 the same file, Twin continues the same fork: the same ledger, the same values,
 and a clock that starts at the fork's time. Give the file to someone else, or
 to a CI job, and they test against exactly the state you did. What you did on
-the Twin itself is not in it.
+the Twin itself is not in it. To keep that too, use `--state`:
+
+```bash
+twin fork mainnet --state work.json.gz            # make one, or continue it
+```
+
+Stop that Twin and start it again with the same file, and your transactions,
+balances and changes are there, with the accounts you act as and the ledger it
+had reached. Its clock goes on from the time of its last ledger. Snapshots are
+not kept. With `--cache` as well, a new `--state` starts from that recorded fork,
+and leaves it as it is.
+
+A `--state` file holds your transactions as you signed them, so keep it to
+yourself. To share what you did, save a bundle, which has no signatures (see
+"Receipts").
 
 Offline, Twin can only serve what the file holds:
 
@@ -340,7 +369,7 @@ Stellar CLI prints (`{"symbol": "Admin"}`).
 | `twin_setLedgerEntry` | `xdr` (a `LedgerEntry` or `LedgerEntryData`), `liveUntilLedgerSeq` | Any ledger entry |
 | `twin_removeLedgerEntry` | `key` (a `LedgerKey`) | Deletes an entry |
 | `twin_setCode` | `contract`, `wasm` (base64) or `wasmHash` (hex) | Replaces a contract's code, keeping its storage |
-| `twin_impersonate`, `twin_stopImpersonating` | `address` (a `G...` account) | Lets transactions act as that account without its keys (below) |
+| `twin_impersonate`, `twin_stopImpersonating` | `address` (a `G...` account or `C...` contract) | Lets transactions act as that account or contract without its keys (below) |
 | `twin_mine` | `count`, `interval` (seconds) | Closes empty ledgers |
 | `twin_warp` | `ledger`, `time`, `ledgers` or `seconds` | Jumps to a later ledger and time in one ledger. Entries whose TTL runs out expire, and a later transaction must restore them, as on mainnet |
 | `twin_snapshot` | none | Saves the whole state; returns an `id` |
@@ -351,10 +380,11 @@ Stellar CLI prints (`{"symbol": "Admin"}`).
 | `twin_accounts` | none | The dev accounts' addresses |
 | `twin_info` | none | The fork ledger, upstream, entry marks, impersonated accounts and snapshots |
 
-### Acting as any account
+### Acting as any account or contract
 
-After `twin_impersonate`, Twin accepts that account's authorization without
-its keys, and the contracts and the host check everything else as usual.
+After `twin_impersonate`, Twin accepts that account's or contract's
+authorization without its keys, and the contracts and the host check everything
+else as usual.
 
 A transaction whose source, fee-bump source or operation source is
 impersonated needs no signature from that account. For example, acting as
@@ -393,8 +423,14 @@ authorization unsigned: build it, simulate it, sign the envelope only, and
 send it. `scripts/price_drop.py` does this with the Stellar CLI
 (`--build-only`, `tx simulate`, `tx sign`, `tx send`).
 
-Contract accounts (`C...`) cannot be impersonated yet; use `twin_setCode` to
-swap in code whose `__check_auth` accepts what you need.
+A contract (`C...`) has no keys: its own `__check_auth` decides what it
+authorizes, and many admin contracts have none. So for that one call Twin shows
+the host the contract's own code with a small check in front, which accepts a
+number that only this Twin knows. Everything else in the contract runs as it is,
+and the changed code never reaches Twin's stored state.
+`scripts/pause_pool.py` pauses Blend's main pool this way. A Stellar asset's
+contract has no code to put the check in, so it cannot be impersonated; act as
+the asset's issuer instead.
 
 ### Traces
 
@@ -452,10 +488,26 @@ mainnet, so Twin has three guards:
   With `--offline` Twin cannot ask mainnet, so the check only knows the
   accounts in the cache file.
 
-Of the classic operations, Twin applies CreateAccount, Payment (no path
-payments) and ChangeTrust, with stellar-core's checks, result codes, fees
-and CAP-67 events. A transaction with any other classic operation gets the
-JSON-RPC error `-32001`, with a message naming the operation.
+### Order books
+
+Stellar RPC can read an offer if you know its ID, but cannot list the offers for
+a pair of assets. So when a transaction first trades a pair, Twin asks Horizon
+which offers there are (`--horizon`), and reads each offer it trades with, and
+its seller's balances, from Stellar RPC like any other entry.
+
+The book is the one at the fork. Twin leaves out offers made since, and puts back
+the ones mainnet has changed or filled since, as they were, from the ledgers it
+reads. If it cannot show that a book is complete, `--strict` refuses to trade on
+it.
+
+A busy pair has thousands of offers, and the first trade on one can take several
+seconds. After that it is as fast as any other transaction. Offline, a book that
+the file does not hold is served as empty, with a warning.
+
+When an issuer takes away an account's right to hold an asset, the network also
+deletes that account's offers and takes its shares out of liquidity pools. Twin
+lists those with Horizon too, and checks the list against the account's own
+entries. If they do not add up, it stops with an error.
 
 ## How exact is it?
 
@@ -492,34 +544,36 @@ pools, 5 trust lines, 4 contract entries and 3 accounts), and Twin returned all
 ### Conformance
 
 `twin conformance` replays transactions mainnet has already applied. It picks
-them from recent ledgers, spread over eight kinds (contract calls plain,
-fee-bumped and failed, restores, TTL extensions, and classic transactions
-plain, fee-bumped and failed) and over as many different contracts as it can.
-For each one it rebuilds the state it ran on from mainnet's ledger meta,
-applies it, and compares the outcome with mainnet's record byte for byte:
+them from recent ledgers, spread over the kinds in the table below and over as
+many different contracts as it can. For each one it rebuilds the state it ran on
+from mainnet's ledger meta, applies it, and compares the outcome with mainnet's
+record byte for byte:
 
 - the result code, return value, events and every entry change;
 - separately, every fee charged and refunded, and the fee events.
 
-On 15 December 2026 Twin replayed 969 transactions from ledgers 66005495 to
-66006494, calling 121 different contracts. All 969 matched, and so did all 969
-fees. Another 31 were picked but skipped, because mainnet's records no longer
-say what they read. The [full report](conformance/2026-12-15.json) lists every
-transaction.
+On 1 January 2027 it picked 1,000 of the 125,228 transactions in ledgers 66295636
+to 66296035. Twin replayed 843 of them, calling 126 different contracts. All 843
+matched, and so did all 843 fees. The other 157 were skipped, because mainnet's
+records do not say all that they read. The
+[full report](conformance/2027-01-01.json) lists every transaction.
 
 | Kind | In those ledgers | Replayed | Matched | Fees matched | Skipped |
 |---|---|---|---|---|---|
-| Contract call | 1,488 | 161 | 161 | 161 | 5 |
-| Contract call, fee bump | 56,613 | 161 | 161 | 161 | 5 |
-| Contract call, failed | 2,002 | 147 | 147 | 147 | 19 |
-| Restores archived entries | 5 | 3 | 3 | 3 | 2 |
+| Contract call | 1,060 | 121 | 121 | 121 | 4 |
+| Contract call, fee bump | 22,515 | 120 | 120 | 120 | 4 |
+| Contract call, failed | 975 | 107 | 107 | 107 | 17 |
+| Restores archived entries | 7 | 5 | 5 | 5 | 2 |
 | Extends TTLs | 0 | 0 | 0 | 0 | 0 |
-| Payment, new account or trust line | 7,515 | 166 | 166 | 166 | 0 |
-| The same, fee bump | 2,028 | 166 | 166 | 166 | 0 |
-| The same, failed | 1,042 | 165 | 165 | 165 | 0 |
+| Offers and path payments | 50,759 | 124 | 124 | 124 | 0 |
+| Offers and path payments, failed | 43,378 | 11 | 11 | 11 | 113 |
+| Other classic operations | 4,936 | 124 | 124 | 124 | 0 |
+| The same, fee bump | 892 | 124 | 124 | 124 | 0 |
+| The same, failed | 706 | 107 | 107 | 107 | 17 |
 
-Those ledgers held 218,838 transactions, of which Twin applies the kinds above
-(70,693); the other 148,145 use classic operations it does not apply.
+An earlier run, on 15 December 2026, matched 969 of 969, before Twin applied
+offers, path payments and most other classic operations
+([report](conformance/2026-12-15.json)).
 
 ```bash
 twin conformance --count 50
@@ -527,10 +581,18 @@ twin conformance --count 50
 
 What this does and does not say:
 
-- It covers the operations Twin applies. Transactions with other classic
-  operations, such as offers and path payments, are counted but not replayed.
-  No transaction in those ledgers only extended a TTL, so that operation is not
-  covered by the rate.
+- Most failed trades cannot be checked. Mainnet's records say which offers a
+  trade used, but not which others there were, and that is what most failures
+  depend on. So 113 of the 124 picked were skipped.
+- For the same reason, a trade is replayed against the offers it used. That
+  checks what Twin does with them, not that it would have chosen them from the
+  whole book. `scripts/check-books.py` checks that part: it asks Horizon what nine
+  trades give at the fork ledger and makes them on Twin. On 1 January 2027, on two
+  new forks, all 13 trades that Horizon still priced at the fork ledger agreed: 7
+  to the last digit, and 6 but for rounding, where Twin rounds as stellar-core
+  does and Horizon's estimate does not.
+- No transaction in the sample only extended a TTL, or used AllowTrust,
+  BumpSequence, RevokeSponsorship or Inflation, so the rate does not cover those.
 - Two things are left out of the comparison, because Stellar RPC does not
   expose them or their order depends on stellar-core's internal state: the
   order of an operation's changes to different entries, and the ledger a TTL
@@ -599,8 +661,9 @@ rehearsal assumed.
 
 Bundles never contain signatures, so no one can submit a rehearsed transaction
 to mainnet. A replay therefore takes it that each account signed. That is why
-a transaction cannot be bundled if a contract account (`C...`), a delegate or
-an extra signer authorizes it: only the signature would show the outcome.
+a transaction cannot be bundled if a contract account (`C...`) that Twin was not
+acting as, a delegate or an extra signer authorizes it: only the signature would
+show the outcome.
 
 A receipt proves that a rehearsal can be repeated from state that matches
 mainnet. It does not prove that Twin behaves as mainnet does; that is what the
@@ -613,6 +676,11 @@ upgraded, and a receipt cannot be changed.
 
 ## What is simulated rather than real
 
+- Which offers are on an order book comes from Horizon, as Stellar RPC cannot
+  list them. The offers themselves, and everything else a trade reads, come from
+  Stellar RPC and carry a mark.
+- A bundle holds the offers a trade met. A replay cannot tell whether the book
+  had a better one.
 - Friendbot sends real transactions, from an account of Twin's own that it
   fills with XLM as needed.
 - The cheat methods write entries directly. No transaction is
@@ -630,6 +698,9 @@ upgraded, and a receipt cannot be changed.
   one signature check per authorizing account. The extra signer makes the
   account entry the host reads slightly larger, so CPU use can differ a
   little from a real signature's.
+- To act as an impersonated contract, Twin puts a small check in front of the
+  contract's own `__check_auth`, for the length of one call. What the contract's
+  own check would have used or refused, such as a spending limit, does not apply.
 - Each transaction closes a ledger of its own, at the time on Twin's clock:
   the real time, plus however far `twin_warp` or `twin_mine` moved it.
   Ledgers closed within the same second share their close time. Mainnet
@@ -668,7 +739,8 @@ upgraded, and a receipt cannot be changed.
   the same simulation gives the same answer twice.
 - `xdrFormat: "json"` is not supported yet; base64 is.
 - A fork continued from a `--cache` file starts at the fork ledger's time, not
-  now, so recorded oracle prices are as fresh as they were.
+  now, so recorded oracle prices are as fresh as they were. One continued from a
+  `--state` file starts at the time of its own last ledger.
 - With `--no-follow`, a key mainnet has no entry for is reported as absent
   even if it existed at the fork and was deleted afterwards, and a longer time
   to live is not seen as a change.
@@ -702,7 +774,7 @@ contracts/receipts      the receipts contract
 js/                     TypeScript client and test fixture
 conformance/            full reports of published conformance runs
 receipts/               the Blend liquidation as a bundle, replayed by the tests
-demo/                   the recorded fork that make demo runs on
+demo/                   the recorded forks that the demos run on
 examples/counter        a small contract for make deploy-demo
 scripts/                the demos, the installer, and checks against mainnet
 Makefile, Dockerfile    the commands above, and the images
