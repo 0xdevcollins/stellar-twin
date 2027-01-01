@@ -21,15 +21,25 @@ and a Blend borrower's position liquidated, traced and reverted
 `make demo-live` runs the same on a new fork, which needs internet access to
 `mainnet.sorobanrpc.com`.
 
+`make upgrade-demo` is a second demo on the same recorded fork, also offline: an
+upgrade of Blend's price oracle, as the oracle's admin, that succeeds and leaves
+Blend without a price (`scripts/bad_upgrade.py`, which uses `price_drop.py`'s
+helpers and the same launcher). `make pause-demo` is a third, on a fork of its
+own, `demo/blend-pool.json.gz`: Blend's main pool paused as its admin, a
+contract (`scripts/pause_pool.py`).
+
 ## Other checks
 
 These need that access too.
 
-`make deploy-demo` deploys and calls a contract with the Stellar CLI. It also
-needs the wasm target (`rustup target add wasm32v1-none`).
+`make deploy-demo` deploys and calls a contract with the Stellar CLI, and trades
+on mainnet's order book. It also needs the wasm target
+(`rustup target add wasm32v1-none`) and `horizon.stellar.org`; set `TWIN_HORIZON`
+to use another Horizon.
 
 `./scripts/compare-demo.sh` compares Twin's simulations with mainnet's,
-field by field.
+field by field. `scripts/check-books.py`, run right after a fork, compares
+trades with what Horizon says they give; run it after a change to order books.
 
 `./target/release/twin conformance --count 50` replays recent mainnet
 transactions and compares every result with mainnet's record. Run it after any
@@ -56,8 +66,8 @@ against `make demo`'s numbers, then builds and tests the web page. It needs Node
 demo's numbers change, change them in `js/test/web/engine.test.mjs` too. The
 plain `cargo` commands above skip that crate.
 
-`.github/workflows/checks.yml` runs `make check`, `make test`, `make test-web` and
-`make demo` on every push to GitHub. `.github/workflows/pages.yml` runs
+`.github/workflows/checks.yml` runs `make check`, `make test`, `make test-web`,
+`make demo`, `make upgrade-demo` and `make pause-demo` on every push to GitHub. `.github/workflows/pages.yml` runs
 `make test-web` on every push to `main`, then publishes `target/page/` at
 https://0xdevcollins.github.io/stellar-twin/.
 
@@ -83,18 +93,24 @@ release, run `./scripts/package.sh <target>`.
   (`network.rs`), Twin's own ledgers (`chain.rs`), event filters
   (`events.rs`), the `Twin` type and `send_transaction` (`lib.rs`),
   friendbot (`friendbot.rs`), the cheat methods (`cheats.rs`), impersonation
-  (`impersonate.rs`) and `twin_trace` (`trace.rs`).
+  (`impersonate/`, where `wasm.rs` puts a check in front of a contract's own)
+  and `twin_trace` (`trace.rs`).
+  `books.rs` holds the order books at the fork, and `horizon.rs` asks Horizon
+  which offers are in them, as Stellar RPC cannot list any.
   `follow.rs` reads the ledgers mainnet closes after the fork and keeps what
   changed entries held before. `conformance.rs` replays mainnet transactions.
   `bundle.rs` records and replays what a Twin did, and `receipt.rs` reads
-  receipts from the contract. `cache.rs` is the `--cache` file. `platform.rs` is
+  receipts from the contract. `cache.rs` is the `--cache` file, to which
+  `session.rs` adds what was done on the Twin for `--state`. `platform.rs` is
   what Twin needs from the machine (the time, random bytes, a deep stack), with
   a version for web pages.
 - `crates/twin-core/src/apply`: applying a transaction. `validate.rs` holds
   stellar-core's checks in its order, `signatures.rs` its signature
   algorithm, `fees.rs` resource fees, `soroban.rs` the three Soroban
-  operations and their meta, `classic.rs` the classic subset (CreateAccount,
-  Payment, ChangeTrust; tests in `classic_tests.rs`), `realkeys.rs` the
+  operations and their meta, `classic/` every other operation (`mod.rs` runs
+  them, `offers.rs`, `exchange.rs` and `pools.rs` trade, `sponsorship.rs` counts
+  reserves, `tracked.rs` records what each one changes; tests in
+  `classic_tests/`), `realkeys.rs` the
   real-key guard, `modules.rs` the compiled-contract cache, `working.rs` the writes of the ledger being
   closed, and `mod.rs` the order of a ledger close.
 - `crates/twin-rpc`: the JSON-RPC methods (`lib.rs`) and the HTTP server that
@@ -129,6 +145,9 @@ release, run `./scripts/package.sh <target>`.
 - `demo/mainnet.json.gz`: the fork `make demo` runs on, recorded with
   `make record-demo`. If you change the cache format, or what the demo reads,
   record it again. `crates/twin-core/tests/demo_fork.rs` checks it still loads.
+- `demo/blend-pool.json.gz`: the fork `make pause-demo` runs on. To record it again,
+  delete it and run the same target without `TWIN_OFFLINE`, as in
+  `TWIN_STEPS=scripts/pause_pool.py TWIN_CACHE=demo/blend-pool.json.gz ./scripts/price-drop.sh`.
 - `examples/counter`: a small contract for `make deploy-demo`. It is its own Cargo
   workspace, built for wasm with `stellar contract build`.
 
@@ -159,9 +178,17 @@ release, run `./scripts/package.sh <target>`.
 - `trace.html` shows values that contracts chose, so it puts them on the page
   as text only, and it loads nothing from other sites.
 - Offline, what is not in the cache file is reported as absent, marked
-  `unverified`, counted and warned about. Never serve it as certain.
+  `unverified`, counted and warned about. Never serve it as certain, and never
+  save it: a later Twin would take it for what the network said.
 - `scripts/price_drop.py` and `crates/twin-wasm/js/price-drop.mjs` do the same
   steps. Change both together.
 - Dev account keys are random for each install. Never add fixed or
   well-known keys.
-- Impersonation must never write Twin's signer into stored state.
+- Impersonation must never write Twin's signer, or the code it adds to a
+  contract, into stored state.
+- An order book counts as known only if Horizon listed it at or after the fork
+  and Twin has read every ledger up to that listing. `--strict` refuses any other;
+  without it, a transaction that used one is warned about, listed in `twin_info`
+  and never bundled.
+- A `--state` file holds signed transactions. Keep it out of the repository, and
+  never make a command that publishes one; a bundle is what people share.

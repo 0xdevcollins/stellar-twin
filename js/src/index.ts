@@ -79,7 +79,11 @@ export interface TwinInfo {
   upstream: string | null;
   /** The file that keeps what Twin copied, if it was started with one. */
   cache: string | null;
+  /** The file that keeps the whole Twin, if it was started with one. */
+  state: string | null;
   offline: boolean;
+  /** The Horizon that lists offers for order books; null if there is none. */
+  horizon: string | null;
   networkPassphrase: string;
   protocolVersion: number;
   hostProtocolVersion: number;
@@ -94,6 +98,12 @@ export interface TwinInfo {
   absentKeys: number;
   /** Keys an offline Twin was asked for that its cache does not hold. */
   notInCache: number;
+  /**
+   * Order books that transactions used before Twin could tell which offers they
+   * held at the fork, such as "USDC:G… for native". Those trades may have had
+   * another price.
+   */
+  unprovenBooks: string[];
   upstreamCalls: number;
   /** Twin reads the ledgers the network closes after the fork, unless told not to. */
   follower: {
@@ -330,7 +340,9 @@ export class Twin {
 
   /**
    * Accepts transactions and contract authorizations from this account without
-   * its signature. `revert` does not undo this; `stopImpersonating` does.
+   * its signature, and contract authorizations from this contract (`C...`)
+   * without what its own code would ask for. `revert` does not undo this;
+   * `stopImpersonating` does.
    */
   impersonate(account: AddressLike): Promise<Impersonation> {
     return this.rpc("twin_impersonate", { address: strkey(account) });

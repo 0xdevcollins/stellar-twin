@@ -15,6 +15,7 @@
 use crate::apply::frame::Frame;
 use crate::apply::validate::account_key;
 use crate::apply::{self, classic, modules::Modules, prng_seed, Closing, Placement};
+use crate::books::Source;
 use crate::bundle;
 use crate::chain::sha256;
 use crate::follow::{expires_unseen, has_ttl};
@@ -57,18 +58,22 @@ pub enum Kind {
     InvokeFailed,
     Restore,
     ExtendTtl,
+    Trade,
+    TradeFailed,
     Classic,
     ClassicFeeBump,
     ClassicFailed,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 8] = [
+    pub const ALL: [Kind; 10] = [
         Kind::Invoke,
         Kind::InvokeFeeBump,
         Kind::InvokeFailed,
         Kind::Restore,
         Kind::ExtendTtl,
+        Kind::Trade,
+        Kind::TradeFailed,
         Kind::Classic,
         Kind::ClassicFeeBump,
         Kind::ClassicFailed,
@@ -81,9 +86,11 @@ impl Kind {
             Kind::InvokeFailed => "contract call, failed",
             Kind::Restore => "restores archived entries",
             Kind::ExtendTtl => "extends TTLs",
-            Kind::Classic => "classic payment or trust line",
-            Kind::ClassicFeeBump => "classic, fee bump",
-            Kind::ClassicFailed => "classic, failed",
+            Kind::Trade => "offers and path payments",
+            Kind::TradeFailed => "offers and path payments, failed",
+            Kind::Classic => "other classic operations",
+            Kind::ClassicFeeBump => "other classic, fee bump",
+            Kind::ClassicFailed => "other classic, failed",
         }
     }
 }
@@ -120,10 +127,8 @@ pub struct Report {
     pub last_ledger: u32,
     /// Every transaction in those ledgers.
     pub transactions: usize,
-    /// How many of them are of a kind Twin applies.
-    pub applicable: BTreeMap<Kind, usize>,
-    /// How many use classic operations Twin does not apply.
-    pub unsupported: usize,
+    /// How many of them are of each kind.
+    pub kinds: BTreeMap<Kind, usize>,
     pub replayed: Vec<Replayed>,
     pub skipped: Vec<Skipped>,
 }
@@ -202,8 +207,7 @@ pub fn run(upstream_url: &str, plan: &Plan, progress: &dyn Fn(String)) -> Result
         first_ledger: latest + 1 - plan.ledgers,
         last_ledger: latest,
         transactions: sampler.transactions,
-        applicable: std::mem::take(&mut sampler.applicable),
-        unsupported: sampler.unsupported,
+        kinds: std::mem::take(&mut sampler.kinds),
         replayed: Vec::new(),
         skipped: Vec::new(),
     };
@@ -386,9 +390,8 @@ struct Sampler {
     readers: HashMap<[u8; 32], Vec<(usize, usize)>>,
     seen: HashSet<(Kind, String)>,
     per_kind: BTreeMap<Kind, usize>,
-    applicable: BTreeMap<Kind, usize>,
+    kinds: BTreeMap<Kind, usize>,
     transactions: usize,
-    unsupported: usize,
 }
 
 impl Sampler {
@@ -401,9 +404,8 @@ impl Sampler {
             readers: HashMap::new(),
             seen: HashSet::new(),
             per_kind: BTreeMap::new(),
-            applicable: BTreeMap::new(),
+            kinds: BTreeMap::new(),
             transactions: 0,
-            unsupported: 0,
         }
     }
 
@@ -494,12 +496,8 @@ impl Sampler {
     ) -> Result<()> {
         self.transactions += 1;
         let frame = Frame::new(envelope, self.network_id)?;
-        if classic::unsupported(&frame).is_some() {
-            self.unsupported += 1;
-            return Ok(());
-        }
         let kind = kind_of(&frame, &tx.result.result);
-        *self.applicable.entry(kind).or_default() += 1;
+        *self.kinds.entry(kind).or_default() += 1;
         let what = describe(&frame);
         let repeat = !self.seen.insert((kind, what.clone()));
         let taken = self.per_kind.entry(kind).or_default();
@@ -514,6 +512,7 @@ impl Sampler {
             .ok_or_else(|| anyhow!("internal error: no ledger before"))?;
         let header = &ledger.ledger_header.header;
         let reads = reads_of(&frame, tx, header.ledger_seq)?;
+        let id_pool = first_offer_id(tx)?.map_or(parent.0.id_pool, |id| id - 1);
         let at = self.candidates.len();
         for (r, read) in reads.iter().enumerate() {
             if !read.resolved() {
@@ -535,6 +534,7 @@ impl Sampler {
             placement: Placement {
                 base_fee,
                 prng_seed: prng_seed(header.scp_value.tx_set_hash.0, index as u64),
+                id_pool,
             },
             recorded: tx.clone(),
             reads,
@@ -621,6 +621,10 @@ fn kind_of(frame: &Frame, result: &TransactionResult) -> Kind {
         result.result,
         TransactionResultResult::TxSuccess(_) | TransactionResultResult::TxFeeBumpInnerSuccess(_)
     );
+    let trades = || {
+        let mut ops = frame.operations().iter();
+        ops.any(|op| !classic::trades(&op.body).is_empty())
+    };
     match (&frame.operations()[0].body, succeeded) {
         (OperationBody::RestoreFootprint(_), _) => Kind::Restore,
         (OperationBody::ExtendFootprintTtl(_), _) => Kind::ExtendTtl,
@@ -634,6 +638,8 @@ fn kind_of(frame: &Frame, result: &TransactionResult) -> Kind {
         (OperationBody::InvokeHostFunction(_), false) => Kind::InvokeFailed,
         (OperationBody::InvokeHostFunction(_), true) if bumped => Kind::InvokeFeeBump,
         (OperationBody::InvokeHostFunction(_), true) => Kind::Invoke,
+        (_, false) if trades() => Kind::TradeFailed,
+        (_, true) if trades() => Kind::Trade,
         (_, false) => Kind::ClassicFailed,
         (_, true) if bumped => Kind::ClassicFeeBump,
         (_, true) => Kind::Classic,
@@ -721,6 +727,22 @@ fn reads_of(frame: &Frame, tx: &TransactionResultMetaV1, ledger: u32) -> Result<
     Ok(reads)
 }
 
+/// The ID of the first offer the transaction put on a book. IDs are given out
+/// in order, so it is one more than the last one before the transaction.
+fn first_offer_id(tx: &TransactionResultMetaV1) -> Result<Option<u64>> {
+    let TransactionMeta::V4(meta) = &tx.tx_apply_processing else {
+        bail!("expected transaction meta v4");
+    };
+    let created = changes_of(meta).filter_map(|change| match change {
+        LedgerEntryChange::Created(LedgerEntry {
+            data: LedgerEntryData::Offer(o),
+            ..
+        }) => u64::try_from(o.offer_id).ok(),
+        _ => None,
+    });
+    Ok(created.min())
+}
+
 /// What the fee source paid before the transactions ran.
 fn fee_charged_first(tx: &TransactionResultMetaV1) -> Result<i64> {
     let balance = |e: &LedgerEntry| match &e.data {
@@ -754,6 +776,7 @@ impl Candidate {
             close_time: self.close_time,
             base_fee: parent.base_fee,
             base_reserve: parent.base_reserve,
+            pool_flags: apply::pool_flags(parent),
             impersonating: &impersonating,
         };
         let mut replayed = Replayed {
@@ -848,7 +871,13 @@ impl Candidate {
                 entries.push((key, None));
             }
         }
-        Ok(MainnetCopy::recorded(self.ledger - 1, entries))
+        let copy = MainnetCopy::recorded(self.ledger - 1, entries);
+        // The offers a transaction traded with are in its meta. One that
+        // failed has none, so which offers it met is not known.
+        Ok(match self.kind {
+            Kind::TradeFailed => copy.with_books(Source::Unrecorded),
+            _ => copy,
+        })
     }
 }
 

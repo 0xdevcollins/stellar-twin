@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # Twin demo: fork Stellar mainnet, then use the Stellar CLI against the fork
 # as if it were mainnet. Deploy a contract, call it, move real XLM to a real
-# mainnet account, and read the results back through the standard RPC.
+# mainnet account, trade on mainnet's order book, and read the results back
+# through the standard RPC.
 # Nothing is sent to mainnet.
 #
 # Needs: Rust (cargo) with the wasm32v1-none target, the Stellar CLI,
-# python3, curl, and internet access to mainnet.sorobanrpc.com.
-# Set TWIN_PORT if port 8000 is taken.
+# python3, curl, and internet access to mainnet.sorobanrpc.com and
+# horizon.stellar.org. Set TWIN_PORT if port 8000 is taken, and TWIN_HORIZON to
+# read the offers from another Horizon.
 set -euo pipefail
 
 PORT="${TWIN_PORT:-8000}"
@@ -74,12 +76,20 @@ stellar contract invoke --id "$XLM" --source alice --network twin -- \
   transfer --from alice --to "$MAINNET_ACCOUNT" --amount 50000000
 printf 'after:  '; balance "$MAINNET_ACCOUNT"
 
-step "A classic payment of 1 XLM to the same account, and an operation Twin does not apply yet"
+step "A classic payment of 1 XLM to the same account"
 stellar tx new payment --source alice --destination "$MAINNET_ACCOUNT" \
   --asset native --amount 10000000 --network twin >/dev/null
 printf 'after:  '; balance "$MAINNET_ACCOUNT"
-stellar tx new manage-data --source alice --data-name demo --data-value 01 \
-  --network twin 2>&1 | grep -m1 -o 'message: "[^"]*' | cut -c11- || true
+
+step "Selling 100 XLM for USDC, to the offers on mainnet's order book"
+USDC=USDC:$MAINNET_ACCOUNT
+stellar tx new change-trust --source alice --line "$USDC" --network twin >/dev/null
+stellar tx new path-payment-strict-send --source alice --send-asset native \
+  --send-amount 1000000000 --destination alice --dest-asset "$USDC" --dest-min 1 \
+  --network twin >/dev/null
+printf 'USDC received, in units of 0.0000001: '
+stellar contract invoke --id "$(stellar contract id asset --asset "$USDC" --network twin)" \
+  --source alice --network twin --send=no -- balance --id alice
 
 step "Reading Twin's own ledgers back through the standard RPC"
 FORK=$(rpc twin_info | python3 -c 'import json,sys; print(json.load(sys.stdin)["result"]["forkLedger"])')

@@ -6,10 +6,11 @@
 //! close no ledger and record no meta, except twin_mine and twin_warp, which
 //! close empty ledgers.
 
-use crate::bundle::{Event, Journal};
-use crate::chain::{self, sha256, Chain, ClosedLedger};
-use crate::impersonate::Impersonation;
+use crate::bundle::Event;
+use crate::chain::{self, sha256, ClosedLedger};
+use crate::impersonate::{code_hash, Actor, Actors, Impersonation};
 use crate::network::Settings;
+use crate::session::Session;
 use crate::state::{describe_key, Mark, Overlay, StoredEntry, View};
 use crate::{simulate, LedgerState, Twin, XDR_LIMITS};
 use anyhow::{anyhow, bail, Context, Result};
@@ -44,19 +45,10 @@ const AUTHORIZED_FLAG: u32 = 1;
 const TRUSTLINE_CLAWBACK_ENABLED_FLAG: u32 = 4;
 const AUTH_CLAWBACK_ENABLED_FLAG: u32 = 8;
 
-/// A copy of everything twin_revert restores.
-#[derive(Clone)]
-pub(crate) struct Saved {
-    overlay: Overlay,
-    ledger: LedgerState,
-    chain: Chain,
-    journal: Journal,
-}
-
 #[derive(Default)]
 pub(crate) struct Snapshots {
     next: u64,
-    saved: BTreeMap<u64, Saved>,
+    saved: BTreeMap<u64, Session>,
 }
 
 impl Snapshots {
@@ -877,12 +869,7 @@ impl Twin {
     /// and returns an id for twin_revert.
     pub fn snapshot(&self) -> Value {
         let _writer = self.writer.lock().unwrap();
-        let saved = Saved {
-            overlay: self.overlay.read().unwrap().clone(),
-            ledger: self.ledger(),
-            chain: self.chain.read().unwrap().clone(),
-            journal: self.journal.read().unwrap().clone(),
-        };
+        let saved = self.session();
         let mut snapshots = self.snapshots.lock().unwrap();
         snapshots.next += 1;
         let id = snapshots.next;
@@ -905,33 +892,42 @@ impl Twin {
         *self.chain.write().unwrap() = saved.chain;
         *self.journal.write().unwrap() = saved.journal;
         *self.ledger.write().unwrap() = saved.ledger;
+        self.keep();
         Ok(json!({"reverted": id, "latestLedger": ledger}))
     }
 
-    /// twin_impersonate: lets transactions act as `address` without its
-    /// keys. Only accounts (G...) for now.
+    /// twin_impersonate: lets transactions act as `address`, an account or a
+    /// contract, without its keys.
     pub fn impersonate(&self, address: &str) -> Result<Value> {
-        let id = impersonable(address)?;
-        let added = self.impersonating.write().unwrap().insert(id);
+        let actor: Actor = address.parse()?;
+        if let Actor::Contract(contract) = &actor {
+            let found = self.ledger_entries(&[instance_key(contract)])?;
+            code_hash(contract, found[0].as_ref().map(|e| &*e.entry))?;
+        }
+        let _writer = self.writer.lock().unwrap();
+        let added = self.impersonating.write().unwrap().insert(actor);
+        self.keep();
         Ok(json!({"address": address, "impersonating": true, "changed": added}))
     }
 
     pub fn stop_impersonating(&self, address: &str) -> Result<Value> {
-        let id = impersonable(address)?;
-        let removed = self.impersonating.write().unwrap().remove(&id);
+        let actor = address.parse()?;
+        let _writer = self.writer.lock().unwrap();
+        let removed = self.impersonating.write().unwrap().remove(&actor);
+        self.keep();
         Ok(json!({"address": address, "impersonating": false, "changed": removed}))
     }
 
-    /// The accounts being impersonated.
-    pub fn impersonating(&self) -> BTreeSet<AccountId> {
+    /// The accounts and contracts being impersonated.
+    pub fn impersonating(&self) -> Actors {
         self.impersonating.read().unwrap().clone()
     }
 
-    /// What a transaction or simulation needs to act for the impersonated
-    /// accounts; None when there are none.
+    /// What a transaction or simulation needs to act for those impersonated;
+    /// None when there are none.
     pub fn impersonation(&self) -> Option<Impersonation> {
-        let accounts = self.impersonating();
-        (!accounts.is_empty()).then(|| Impersonation::new(self.impersonation_key.clone(), accounts))
+        let actors = self.impersonating();
+        (!actors.is_empty()).then(|| Impersonation::new(self.impersonation_key.clone(), actors))
     }
 
     /// Creates accounts holding `balance` stroops, for Twin's dev accounts.
@@ -996,17 +992,6 @@ fn minimum_balance(account: &AccountEntry, base_reserve: u32) -> i64 {
         + selling
 }
 
-fn impersonable(address: &str) -> Result<AccountId> {
-    if address.starts_with('C') {
-        bail!(
-            "Twin impersonates accounts (G...) only for now; contract addresses are not \
-             supported yet"
-        );
-    }
-    AccountId::from_str(address)
-        .map_err(|_| anyhow!("{address:?} is not an account address (G...)"))
-}
-
 /// The account no one has the key to, used as the source of Twin's own
 /// simulated calls.
 fn zero_account() -> AccountId {
@@ -1044,7 +1029,7 @@ fn contract_id(s: &str) -> Result<ContractId> {
     ContractId::from_str(s).map_err(|_| anyhow!("{s:?} is not a contract address (C...)"))
 }
 
-pub(crate) fn instance_key(contract: &ContractId) -> LedgerKey {
+pub fn instance_key(contract: &ContractId) -> LedgerKey {
     LedgerKey::ContractData(LedgerKeyContractData {
         contract: ScAddress::Contract(contract.clone()),
         key: ScVal::LedgerKeyContractInstance,
@@ -1103,7 +1088,7 @@ pub fn parse_asset(s: &str) -> Result<Asset> {
     })
 }
 
-fn asset_name(asset: &Asset) -> String {
+pub(crate) fn asset_name(asset: &Asset) -> String {
     let code = |c: &[u8]| {
         String::from_utf8_lossy(c)
             .trim_end_matches('\0')

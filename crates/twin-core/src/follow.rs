@@ -10,15 +10,17 @@
 //! ledger up to L. If the network closed a ledger in between, the reader
 //! wakes the follower and waits for it, which takes about one call.
 
+use crate::books::Pair;
 use crate::chain::sha256;
+use crate::horizon::Listed;
 use crate::state::{Mark, StoredEntry};
 use crate::upstream::Upstream;
 use crate::XDR_LIMITS;
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use soroban_env_host::xdr::{
-    ContractDataDurability, LedgerCloseMeta, LedgerEntry, LedgerEntryChange, LedgerEntryData,
-    LedgerKey, LedgerKeyTtl, ReadXdr, ScVal, TransactionMeta, WriteXdr,
+    Asset, ContractDataDurability, LedgerCloseMeta, LedgerEntry, LedgerEntryChange,
+    LedgerEntryData, LedgerKey, LedgerKeyTtl, ReadXdr, ScVal, TransactionMeta, WriteXdr,
 };
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
@@ -68,6 +70,9 @@ struct Change<T> {
 
 type Changes<T> = HashMap<[u8; 32], Change<T>>;
 
+/// Offers as they were at the fork, by the hash of the two assets.
+type Offers = HashMap<[u8; 32], Vec<Listed>>;
+
 struct Record {
     /// Every ledger after the fork up to this one has been read.
     through: u32,
@@ -77,6 +82,8 @@ struct Record {
     entries: Changes<Box<[u8]>>,
     /// The ledger each entry lives until.
     ttls: Changes<u32>,
+    /// The offers among `entries` that were there at the fork.
+    offers: Offers,
     /// How many closed ledgers there were left to read at the last look. None
     /// before the first.
     behind: Option<u32>,
@@ -122,6 +129,7 @@ impl ForkHistory {
                 through: fork,
                 entries: HashMap::new(),
                 ttls: HashMap::new(),
+                offers: HashMap::new(),
                 behind: None,
                 wanted: 0,
                 failures: 0,
@@ -234,6 +242,14 @@ impl ForkHistory {
                 ttl_only: false,
             }),
         })
+    }
+
+    /// The offers that sold `pair.0` for `pair.1` at the fork and have
+    /// changed since, as they were.
+    pub fn offers(&self, pair: &Pair) -> Result<Vec<Listed>> {
+        let record = self.record.lock().unwrap();
+        let offers = record.offers.get(&pair_hash(&pair.0, &pair.1)?);
+        Ok(offers.cloned().unwrap_or_default())
     }
 
     /// The follower's progress, for twin_info.
@@ -448,13 +464,27 @@ impl Record {
                         };
                         note(&mut self.ttls, t.key_hash.0, ledger, || Ok(before))
                     }
-                    _ => note(&mut self.entries, key_hash(&e.to_key())?, ledger, || {
-                        Ok(if held {
-                            Before::Held(e.to_xdr(XDR_LIMITS)?.into())
-                        } else {
-                            Before::Unknown
+                    data => {
+                        let hash = key_hash(&e.to_key())?;
+                        if let (LedgerEntryData::Offer(o), true) = (data, held) {
+                            if !self.entries.contains_key(&hash) {
+                                let pair = pair_hash(&o.selling, &o.buying)?;
+                                self.offers.entry(pair).or_default().push(Listed {
+                                    id: o.offer_id,
+                                    seller: o.seller_id.clone(),
+                                    price: o.price.clone(),
+                                    last_modified: e.last_modified_ledger_seq,
+                                });
+                            }
+                        }
+                        note(&mut self.entries, hash, ledger, || {
+                            Ok(if held {
+                                Before::Held(e.to_xdr(XDR_LIMITS)?.into())
+                            } else {
+                                Before::Unknown
+                            })
                         })
-                    }),
+                    }
                 }
             }
             LedgerEntryChange::Created(e) => {
@@ -513,6 +543,12 @@ fn note<T>(
 
 fn key_hash(key: &LedgerKey) -> Result<[u8; 32]> {
     Ok(sha256(&key.to_xdr(XDR_LIMITS)?))
+}
+
+fn pair_hash(selling: &Asset, buying: &Asset) -> Result<[u8; 32]> {
+    let mut both = selling.to_xdr(XDR_LIMITS)?;
+    both.extend(buying.to_xdr(XDR_LIMITS)?);
+    Ok(sha256(&both))
 }
 
 /// Whether the network keeps a TTL for entries of this kind.
@@ -613,7 +649,7 @@ pub fn transaction_changes(meta: &TransactionMeta) -> Vec<&LedgerEntryChange> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use soroban_env_host::xdr::{
         ContractDataEntry, ContractId, ExtensionPoint, Hash, LedgerCloseMetaV2, LedgerEntryChanges,
@@ -661,7 +697,7 @@ mod tests {
     }
 
     /// A ledger whose one transaction made `changes`.
-    fn ledger(sequence: u32, changes: Vec<LedgerEntryChange>) -> LedgerCloseMeta {
+    pub(crate) fn ledger(sequence: u32, changes: Vec<LedgerEntryChange>) -> LedgerCloseMeta {
         let mut meta = LedgerCloseMetaV2::default();
         meta.ledger_header.header.ledger_seq = sequence;
         meta.tx_processing = vec![TransactionResultMetaV1 {

@@ -15,6 +15,7 @@ tracing.workspace = true
 imbl.workspace = true
 sha2.workspace = true
 hex.workspace = true
+base64.workspace = true
 ed25519-dalek.workspace = true
 flate2.workspace = true
 
@@ -22,3 +23,7 @@ flate2.workspace = true
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 getrandom.workspace = true
 reqwest.workspace = true
+
+[dev-dependencies]
+# The interpreter the host runs contracts in, to test the code impersonate/wasm.rs writes.
+wasmi = { package = "soroban-wasmi", version = "=29.0.0" }

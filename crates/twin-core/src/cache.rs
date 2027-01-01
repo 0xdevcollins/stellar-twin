@@ -6,23 +6,32 @@
 //! and the same entries, so nothing is read twice. With `--offline` the file
 //! is all there is, and the network is never asked.
 //!
-//! What was done on the Twin is not kept, only what came from the network.
+//! What was done on the Twin is not in that file, only what came from the
+//! network. `twin fork --state <file>` keeps both, in a file of the same kind
+//! with the session added (crate::session).
 
+use crate::books::{Book, Pair};
+use crate::horizon::Listed;
+use crate::impersonate::Actors;
+use crate::session::{SavedSession, Session};
 use crate::state::{Kept, MainnetCopy, Mark, Served, StoredEntry};
 use crate::upstream::LedgerRecord;
 use crate::XDR_LIMITS;
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use flate2::{read::GzDecoder, write::GzEncoder, Compression};
 use serde::{Deserialize, Serialize};
-use soroban_env_host::xdr::{LedgerEntry, LedgerKey, ReadXdr, WriteXdr};
+use soroban_env_host::xdr::{Asset, LedgerEntry, LedgerKey, Price, ReadXdr, WriteXdr};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Raised when the file's layout changes, so an old file is refused.
 const FORMAT: u32 = 1;
+/// The same with a session or order books, which a Twin that reads only the
+/// first refuses.
+const FORMAT_WITH_MORE: u32 = 2;
 
 const SAVE_EVERY: Duration = Duration::from_secs(1);
 
@@ -36,6 +45,12 @@ struct Saved {
     fork: LedgerRecord,
     /// Sorted by key.
     entries: Vec<SavedEntry>,
+    /// The order books read, in the order of their assets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    books: Vec<SavedBook>,
+    /// What was done on the Twin, in a `--state` file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session: Option<SavedSession>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -52,11 +67,32 @@ struct SavedEntry {
     read_at: u32,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SavedBook {
+    /// Asset, base64.
+    selling: String,
+    buying: String,
+    /// Best first.
+    offers: Vec<SavedOffer>,
+    /// These are all the offers there were at the fork, and no others.
+    proven: bool,
+    /// The last ledger they were listed at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    listed_at: Option<u32>,
+}
+
+/// An offer's ID, seller, price (numerator and denominator) and the ledger
+/// that last changed it.
+type SavedOffer = (i64, String, i32, i32, u32);
+
 /// A fork read back from disk.
 pub struct Loaded {
     pub network_passphrase: String,
     pub fork: LedgerRecord,
     pub entries: Vec<Kept>,
+    pub books: Vec<(Pair, Book)>,
+    pub session: Option<SavedSession>,
 }
 
 /// Reads a fork from `path`. None if there is no such file.
@@ -73,9 +109,11 @@ pub fn load(path: &Path) -> Result<Option<Loaded>> {
 pub fn read(source: impl Read, name: &str) -> Result<Loaded> {
     let saved: Saved = serde_json::from_reader(BufReader::new(GzDecoder::new(source)))
         .with_context(|| format!("{name} is not a Twin cache"))?;
-    if saved.format != FORMAT {
+    let format = format_of(&saved);
+    if saved.format != format {
         bail!(
-            "{name} has format {}, and this Twin reads format {FORMAT}; delete it to start a new one",
+            "{name} has format {}, and this Twin reads formats {FORMAT} and \
+             {FORMAT_WITH_MORE}; delete it to start a new one",
             saved.format
         );
     }
@@ -85,11 +123,66 @@ pub fn read(source: impl Read, name: &str) -> Result<Loaded> {
         .map(SavedEntry::decode)
         .collect::<Result<_>>()
         .with_context(|| format!("reading {name}"))?;
+    let books = saved
+        .books
+        .iter()
+        .map(SavedBook::decode)
+        .collect::<Result<_>>()
+        .with_context(|| format!("reading {name}"))?;
     Ok(Loaded {
         network_passphrase: saved.network_passphrase,
         fork: saved.fork,
         entries,
+        books,
+        session: saved.session,
     })
+}
+
+fn format_of(saved: &Saved) -> u32 {
+    if saved.session.is_some() || !saved.books.is_empty() {
+        FORMAT_WITH_MORE
+    } else {
+        FORMAT
+    }
+}
+
+impl SavedBook {
+    fn of((selling, buying): &Pair, book: &Book) -> Result<Self> {
+        let offer = |o: &Listed| {
+            let seller = o.seller.to_string();
+            (o.id, seller, o.price.n, o.price.d, o.last_modified)
+        };
+        Ok(Self {
+            selling: selling.to_xdr_base64(XDR_LIMITS)?,
+            buying: buying.to_xdr_base64(XDR_LIMITS)?,
+            offers: book.offers.iter().map(offer).collect(),
+            proven: book.proven,
+            listed_at: book.listed_at,
+        })
+    }
+
+    fn decode(&self) -> Result<(Pair, Book)> {
+        let asset = |xdr| Asset::from_xdr_base64(xdr, XDR_LIMITS).context("decoding an asset");
+        let offer = |(id, seller, n, d, last_modified): &SavedOffer| {
+            if *n <= 0 || *d <= 0 {
+                bail!("offer {id} has no valid price");
+            }
+            Ok(Listed {
+                id: *id,
+                seller: seller
+                    .parse()
+                    .map_err(|_| anyhow!("{seller} is not an account"))?,
+                price: Price { n: *n, d: *d },
+                last_modified: *last_modified,
+            })
+        };
+        let book = Book {
+            offers: self.offers.iter().map(offer).collect::<Result<_>>()?,
+            proven: self.proven,
+            listed_at: self.listed_at,
+        };
+        Ok(((asset(&self.selling)?, asset(&self.buying)?), book))
+    }
 }
 
 impl SavedEntry {
@@ -144,24 +237,30 @@ pub struct Cache {
     network_passphrase: String,
     fork: LedgerRecord,
     copy: Arc<MainnetCopy>,
-    /// The copy's revision that the file holds. None before the first write.
-    saved: Mutex<Option<u64>>,
+    /// What was done on the Twin, and how often that changed. None if the
+    /// file is not to hold it.
+    session: Option<Mutex<(u64, Session, Actors)>>,
+    /// The revisions of the copy and the session that the file holds. None
+    /// before the first write.
+    saved: Mutex<Option<(u64, u64)>>,
 }
 
 impl Cache {
     /// Writes the fork to `path`, and again whenever the copy has grown,
     /// until the result is dropped.
-    pub fn start(
+    pub(crate) fn start(
         path: PathBuf,
         network_passphrase: String,
         fork: LedgerRecord,
         copy: Arc<MainnetCopy>,
+        session: Option<(Session, Actors)>,
     ) -> Result<Arc<Self>> {
         let cache = Arc::new(Self {
             path,
             network_passphrase,
             fork,
             copy,
+            session: session.map(|(session, actors)| Mutex::new((0, session, actors))),
             saved: Mutex::new(None),
         });
         // Now, so a path that cannot be written stops Twin from starting.
@@ -174,18 +273,30 @@ impl Cache {
         Ok(cache)
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
+    /// Takes note of what was done on the Twin, if the file is to hold it.
+    pub(crate) fn note(&self, now: impl FnOnce() -> (Session, Actors)) {
+        if let Some(kept) = &self.session {
+            let mut kept = kept.lock().unwrap();
+            let (session, actors) = now();
+            *kept = (kept.0 + 1, session, actors);
+        }
     }
 
-    /// Writes the file if the copy changed since it was last written.
+    /// Writes the file if what it holds changed since it was last written.
     pub fn save(&self) -> Result<()> {
         let mut saved = self.saved.lock().unwrap();
-        let revision = self.copy.revision();
+        let session = self.session.as_ref().map(|s| s.lock().unwrap().clone());
+        let revision = (
+            self.copy.revision(),
+            session.as_ref().map_or(0, |(revision, ..)| *revision),
+        );
         if *saved == Some(revision) {
             return Ok(());
         }
-        self.write()
+        let session = session
+            .map(|(_, session, actors)| SavedSession::of(&session, &actors))
+            .transpose()?;
+        self.write(session)
             .with_context(|| format!("writing {}", self.path.display()))?;
         *saved = Some(revision);
         Ok(())
@@ -193,8 +304,8 @@ impl Cache {
 
     /// Writes a new file and then moves it into place, so a Twin that is
     /// stopped halfway leaves the old one whole.
-    fn write(&self) -> Result<()> {
-        let file = Saved {
+    fn write(&self, session: Option<SavedSession>) -> Result<()> {
+        let mut file = Saved {
             format: FORMAT,
             network_passphrase: self.network_passphrase.clone(),
             fork: self.fork.clone(),
@@ -204,7 +315,16 @@ impl Cache {
                 .iter()
                 .map(SavedEntry::of)
                 .collect::<Result<_>>()?,
+            books: self
+                .copy
+                .books()
+                .kept()
+                .iter()
+                .map(|(pair, book)| SavedBook::of(pair, book))
+                .collect::<Result<_>>()?,
+            session,
         };
+        file.format = format_of(&file);
         if let Some(dir) = self.path.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir)?;
         }
@@ -212,7 +332,8 @@ impl Cache {
         name.push(format!(".{}.tmp", std::process::id()));
         let temporary = self.path.with_file_name(name);
         let written = (|| -> Result<()> {
-            let out = BufWriter::new(File::create(&temporary)?);
+            let private = file.session.is_some();
+            let out = BufWriter::new(create(&temporary, private)?);
             let mut gzip = GzEncoder::new(out, Compression::default());
             serde_json::to_writer(&mut gzip, &file)?;
             gzip.finish()?.flush()?;
@@ -226,14 +347,39 @@ impl Cache {
     }
 }
 
+/// A new file in place of any other. Only its owner can read a `private` one:
+/// a session holds signed transactions.
+fn create(path: &Path, private: bool) -> std::io::Result<File> {
+    // A file that is there already would keep its own permissions.
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let mut options = File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    options.open(path)
+}
+
 fn keep_saving(cache: Weak<Cache>) {
     let mut failed = false;
+    let mut pause = SAVE_EVERY;
     loop {
-        std::thread::sleep(SAVE_EVERY);
+        std::thread::sleep(pause);
         let Some(cache) = cache.upgrade() else {
             return;
         };
-        match cache.save() {
+        let started = Instant::now();
+        let outcome = cache.save();
+        // A big file takes a while to write: then write it less often.
+        pause = SAVE_EVERY.max(started.elapsed() * 5);
+        match outcome {
             Ok(()) => failed = false,
             // Once, not every second.
             Err(e) if !failed => {
@@ -332,7 +478,7 @@ mod tests {
             kept(4, Some(7), Mark::Unverified),
         ];
         let copy = offline(entries.clone());
-        Cache::start(file.0.clone(), "a network".into(), record(), copy).unwrap();
+        Cache::start(file.0.clone(), "a network".into(), record(), copy, None).unwrap();
         let loaded = load(&file.0).unwrap().unwrap();
         assert_eq!(loaded.network_passphrase, "a network");
         assert_eq!(loaded.fork.sequence, FORK);
@@ -352,6 +498,7 @@ mod tests {
             network_passphrase: String::new(),
             fork: record(),
             copy: copy.clone(),
+            session: None,
             saved: Mutex::new(None),
         };
         cache.save().unwrap();
@@ -388,5 +535,9 @@ mod tests {
         assert!(found[1].entry.is_none(), "{}", describe_key(&key(9)));
         assert_eq!(found[1].mark, Mark::Unverified);
         assert_eq!(copy.counts().unwrap().not_cached, 1);
+        // Nobody asked the network about it, so a file must not say that it
+        // was absent: a later Twin could take that for proof.
+        let kept: Vec<LedgerKey> = copy.kept().unwrap().into_iter().map(|k| k.key).collect();
+        assert_eq!(kept, [key(1)]);
     }
 }

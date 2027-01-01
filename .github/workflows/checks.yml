@@ -1,5 +1,5 @@
 # Runs the checks, the Rust tests, the tests of the web page and its engine, and
-# the offline demo on every push. None of them needs mainnet. The other JS tests do,
+# the offline demos on every push. None of them needs mainnet. The other JS tests do,
 # so they are not here (see AGENTS.md).
 name: Checks
 
@@ -61,3 +61,7 @@ jobs:
           version: 30.0.1
       - name: A price drop and a liquidation, on a recorded fork
         run: make demo
+      - name: An upgrade that leaves Blend without a price, on the same fork
+        run: make upgrade-demo
+      - name: A pause of Blend's main pool as its admin contract
+        run: make pause-demo

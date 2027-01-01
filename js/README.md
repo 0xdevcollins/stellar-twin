@@ -87,6 +87,7 @@ then any free one. It gives Twin a temporary home with new keys, so your own
   `setTimeout(30)` counts from your clock, so Twin can then answer
   `txTooLate`. Use `setTimeout(0)`, or `timeoutInSeconds: 0` with
   `contract.Client`.
+- `impersonate` takes a contract (`C...`) too, for a protocol whose admin is one.
 - `contract.Client` will not send a call that another account has to authorize
   until that account signs, even if Twin impersonates it. Use
   `server.prepareTransaction` and `server.sendTransaction` for those.

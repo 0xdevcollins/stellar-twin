@@ -214,6 +214,11 @@ fn print_assumptions(bundle: &Bundle) -> Result<()> {
          look the same)",
         assumed.absent.iter(),
     );
+    list(
+        "offers of these assets taken from the bundle as all there were (one that was left out \
+         would not show, and the trades may then have had a better price)",
+        assumed.books.iter(),
+    );
     Ok(())
 }
 
