@@ -16,6 +16,7 @@ pub mod impersonate;
 pub mod network;
 mod platform;
 pub mod receipt;
+pub mod session;
 pub mod simulate;
 pub mod state;
 pub mod trace;
@@ -26,6 +27,7 @@ use chain::Chain;
 use follow::ForkHistory;
 use platform::real_time;
 use serde_json::{json, Value};
+use session::{SavedSession, Session};
 use sha2::{Digest, Sha256};
 use soroban_env_host::xdr::{
     AccountId, LedgerHeader, LedgerHeaderHistoryEntry, LedgerKey, ReadXdr, TransactionEnvelope,
@@ -33,7 +35,7 @@ use soroban_env_host::xdr::{
 };
 use soroban_env_host::DEFAULT_XDR_RW_LIMITS;
 use state::{Kept, MainnetCopy, Mark, MarkCounts, Overlay, Served, StoredEntry, View};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 use upstream::{LedgerRecord, NetworkInfo, Upstream};
 
@@ -67,7 +69,12 @@ pub struct TwinConfig {
     /// Keep what Twin copies from the network in this file. If it exists,
     /// continue the fork it holds instead of making a new one.
     pub cache: Option<PathBuf>,
-    /// Never use the network: serve what `cache` holds and nothing else.
+    /// Keep what Twin copies and what is done on it in this file. If it
+    /// exists, continue from it; otherwise start as without it, from `cache`
+    /// if that is given, which is then only read.
+    pub state: Option<PathBuf>,
+    /// Never use the network: serve what `cache` or `state` holds and nothing
+    /// else.
     pub offline: bool,
 }
 
@@ -93,15 +100,24 @@ pub struct LedgerState {
 impl LedgerState {
     /// The state after Twin closed `ledger` on top of `previous`.
     pub fn of(ledger: &chain::ClosedLedger, previous: &LedgerState) -> Result<Self> {
+        let state = previous.followed_by(ledger)?;
         Ok(Self {
-            sequence: ledger.sequence,
-            hash: hex::encode(ledger.hash),
-            close_time: ledger.close_time,
             // Only ever moved ahead: a ledger that took a second to close
             // must not set the clock back by one.
             clock_offset: previous
                 .clock_offset
                 .max(ledger.close_time as i64 - real_time()?),
+            ..state
+        })
+    }
+
+    /// The same, with the clock as it was.
+    fn followed_by(&self, ledger: &chain::ClosedLedger) -> Result<Self> {
+        Ok(Self {
+            sequence: ledger.sequence,
+            hash: hex::encode(ledger.hash),
+            close_time: ledger.close_time,
+            clock_offset: self.clock_offset,
             protocol_version: ledger.header.ledger_version,
             base_reserve: ledger.header.base_reserve,
             header_xdr: ledger.header.to_xdr_base64(DEFAULT_XDR_RW_LIMITS)?,
@@ -128,7 +144,7 @@ pub struct Twin {
     network_id: [u8; 32],
     fork: LedgerState,
     copy: Arc<MainnetCopy>,
-    /// Keeps `copy` on disk, if asked to.
+    /// Keeps `copy` on disk, and what is done here, if asked to.
     cache: Option<Arc<cache::Cache>>,
     overlay: RwLock<Overlay>,
     ledger: RwLock<LedgerState>,
@@ -155,17 +171,32 @@ pub struct Twin {
 
 impl Twin {
     /// Forks the network behind `config.upstream_url` at its latest ledger,
-    /// or continues the fork that `config.cache` holds.
+    /// or continues the one that `config.state` or `config.cache` holds.
     pub fn fork(config: TwinConfig) -> Result<Self> {
-        let loaded = match &config.cache {
-            Some(path) => cache::load(path)?,
-            None => None,
+        let load = |path: &Option<PathBuf>| match path {
+            Some(path) => cache::load(path),
+            None => Ok(None),
+        };
+        let loaded = match load(&config.state)? {
+            Some(loaded) if loaded.session.is_none() => bail!(
+                "{} holds a fork but nothing that was done on it. To start from it, pass it as \
+                 --cache, and give --state a new file",
+                config.state.as_deref().unwrap_or(Path::new("")).display()
+            ),
+            Some(loaded) => Some(loaded),
+            None => match load(&config.cache)? {
+                Some(loaded) if loaded.session.is_some() => bail!(
+                    "{} also holds what was done on a Twin: continue it with --state",
+                    config.cache.as_deref().unwrap_or(Path::new("")).display()
+                ),
+                loaded => loaded,
+            },
         };
         let start = match loaded {
             Some(loaded) => Start::resume(&config, loaded)?,
             None if config.offline => bail!(
-                "an offline Twin needs a cache that an earlier run filled{}",
-                match &config.cache {
+                "an offline Twin needs a file that an earlier run filled{}",
+                match config.cache.as_ref().or(config.state.as_ref()) {
                     Some(path) => format!(", and there is no {}", path.display()),
                     None => String::new(),
                 }
@@ -190,6 +221,7 @@ impl Twin {
             record,
             entries,
             resumed,
+            session,
         } = start;
 
         let header =
@@ -227,39 +259,73 @@ impl Twin {
         }
         let copy = Arc::new(MainnetCopy::new(upstream.clone(), history, config.strict));
         copy.restore(entries);
-        let cache = match &config.cache {
-            Some(path) if !config.offline => Some(cache::Cache::start(
-                path.clone(),
-                passphrase.clone(),
-                record,
-                copy.clone(),
-            )?),
+        let (session, impersonating) = match session {
+            Some(saved) => saved
+                .restore(&fork)
+                .context("reading what was done on the Twin")?,
+            None => (
+                Session {
+                    overlay: Overlay::new(),
+                    ledger: fork.clone(),
+                    chain: Chain::default(),
+                    journal: Default::default(),
+                },
+                Default::default(),
+            ),
+        };
+        let file = match (&config.state, &config.cache) {
+            (Some(path), _) => Some((path, Some((session.clone(), impersonating.clone())))),
+            (None, Some(path)) if !config.offline => Some((path, None)),
             _ => None,
         };
+        let cache = file
+            .map(|(path, session)| {
+                let (path, passphrase) = (path.clone(), passphrase.clone());
+                cache::Cache::start(path, passphrase, record, copy.clone(), session)
+            })
+            .transpose()?;
         let network_id = Sha256::digest(passphrase.as_bytes()).into();
         Ok(Self {
             config,
             upstream,
             passphrase,
             network_id,
-            ledger: RwLock::new(fork.clone()),
+            ledger: RwLock::new(session.ledger),
             fork,
             copy,
             cache,
-            overlay: RwLock::new(Overlay::new()),
-            chain: RwLock::new(Chain::default()),
-            journal: RwLock::new(Default::default()),
+            overlay: RwLock::new(session.overlay),
+            chain: RwLock::new(session.chain),
+            journal: RwLock::new(session.journal),
             modules: apply::modules::Modules::new()?,
             writer: Mutex::new(()),
             snapshots: Mutex::new(Default::default()),
-            impersonating: RwLock::new(Default::default()),
+            impersonating: RwLock::new(impersonating),
             impersonation_key: random_key()?,
             friendbot_key: Mutex::new(random_key()?),
             dev_accounts: RwLock::new(Vec::new()),
         })
     }
 
-    /// Writes the cache now, if there is one, instead of within a second.
+    /// What was done since the fork, as it is now.
+    fn session(&self) -> Session {
+        Session {
+            overlay: self.overlay.read().unwrap().clone(),
+            ledger: self.ledger(),
+            chain: self.chain.read().unwrap().clone(),
+            journal: self.journal.read().unwrap().clone(),
+        }
+    }
+
+    /// Has a change kept on disk, if Twin was asked to. The caller holds the
+    /// writer lock.
+    fn keep(&self) {
+        if let Some(cache) = &self.cache {
+            cache.note(|| (self.session(), self.impersonating()));
+        }
+    }
+
+    /// Writes the file Twin keeps now, if any, instead of within a second.
     pub fn save_cache(&self) -> Result<()> {
         self.cache.as_ref().map_or(Ok(()), |cache| cache.save())
     }
@@ -413,9 +479,11 @@ impl Twin {
         Ok(SendOutcome::Pending { hash, latest })
     }
 
-    /// Adds to the journal. The caller holds the writer lock.
+    /// Adds to the journal, once the state has changed. The caller holds the
+    /// writer lock.
     fn log(&self, event: bundle::Event) {
         self.journal.write().unwrap().push_back(Arc::new(event));
+        self.keep();
     }
 
     /// The fork ledger, upstream, and how many entries carry each mark.
@@ -439,6 +507,7 @@ impl Twin {
             "latestLedger": self.ledger().sequence,
             "upstream": (!self.config.offline).then(|| self.upstream.url()),
             "cache": self.config.cache,
+            "state": self.config.state,
             "offline": self.config.offline,
             "networkPassphrase": self.passphrase,
             "protocolVersion": self.fork.protocol_version,
@@ -482,6 +551,8 @@ struct Start {
     entries: Vec<Kept>,
     /// It is a fork an earlier Twin made.
     resumed: bool,
+    /// What was done on it.
+    session: Option<SavedSession>,
 }
 
 impl Start {
@@ -522,6 +593,7 @@ impl Start {
             passphrase: network.passphrase,
             entries,
             resumed: false,
+            session: None,
         })
     }
 
@@ -547,6 +619,7 @@ impl Start {
             record: loaded.fork,
             entries: loaded.entries,
             resumed: true,
+            session: loaded.session,
         })
     }
 }

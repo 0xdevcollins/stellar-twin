@@ -1,7 +1,8 @@
 //! Transactions on the recorded fork of `make demo`, so with no network: one
-//! that a contract authorizes.
+//! that a contract authorizes, and what is left of it when Twin stops.
 
 use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
 use stellar_twin_core::simulate::simulate;
 use stellar_twin_core::state::SEQUENCE_OFFSET;
 use stellar_twin_core::xdr::{
@@ -29,6 +30,7 @@ fn config() -> TwinConfig {
         sequence_offset: SEQUENCE_OFFSET,
         follow: true,
         cache: Some(RECORDING.into()),
+        state: None,
         offline: true,
     }
 }
@@ -145,4 +147,98 @@ fn refuses_to_act_as_a_contract_that_cannot_authorize() {
     let nobody = ScAddress::Contract(Default::default()).to_string();
     assert!(refused(&nobody).contains("no instance"));
     assert!(refused("M").contains("not an account"));
+}
+
+/// A folder of its own for each test.
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new(name: &str) -> Self {
+        let folder = std::env::temp_dir().join(format!("twin-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        Self(folder)
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn with_state(state: &Path) -> TwinConfig {
+    TwinConfig {
+        state: Some(state.into()),
+        ..config()
+    }
+}
+
+/// What a state file holds besides the fork.
+fn session_in(state: &Path) -> Value {
+    let file = flate2::read::GzDecoder::new(std::fs::File::open(state).unwrap());
+    let mut file: Value = serde_json::from_reader(file).unwrap();
+    let session = file["session"].take();
+    assert_eq!(session["transactions"].as_array().unwrap().len(), 2);
+    assert_eq!(session["journal"].as_array().unwrap().len(), 4);
+    session
+}
+
+#[test]
+fn a_twin_continues_where_it_stopped() {
+    let folder = Folder::new("state");
+    let state = folder.file("twin.json.gz");
+    let twin = fork(with_state(&state));
+    twin.impersonate(POOL).unwrap();
+    let (first, _) = rehearse(&twin);
+    twin.warp(&stellar_twin_core::cheats::WarpTo {
+        seconds: Some(86_400),
+        ..Default::default()
+    })
+    .unwrap();
+    twin.set_balance(SENDER, "native", 7_000_000_000).unwrap();
+    let (second, outcome) = rehearse(&twin);
+    assert_eq!(outcome, "TxSuccess");
+    let latest = twin.ledger();
+    let trace = twin.trace(&hex::encode(second)).unwrap();
+    twin.save_cache().unwrap();
+    let kept = session_in(&state);
+    drop(twin);
+
+    // Without the file it was first started from: the new one is enough.
+    let again = Twin::fork(TwinConfig {
+        cache: None,
+        ..with_state(&state)
+    })
+    .unwrap();
+    let now = again.ledger();
+    assert_eq!((now.sequence, &now.hash), (latest.sequence, &latest.hash));
+    assert_eq!(now.header_xdr, latest.header_xdr);
+    // Its clock goes on from the last ledger, a day after the fork.
+    assert!(now.now().unwrap() - latest.close_time < 60);
+    assert_eq!(session_in(&state), kept);
+    assert_eq!(again.trace(&hex::encode(second)).unwrap(), trace);
+    assert!(again.chain().tx(&first).is_some());
+    // Still acting as both, it goes on from there.
+    assert_eq!(rehearse(&again).1, "TxSuccess");
+    assert_eq!(again.ledger().sequence, latest.sequence + 1);
+}
+
+#[test]
+fn a_state_file_and_a_cache_are_not_taken_for_each_other() {
+    let folder = Folder::new("mixed-up");
+    let refused = |config| format!("{:#}", Twin::fork(config).err().unwrap());
+    let recording = with_state(Path::new(RECORDING));
+    assert!(refused(recording).contains("pass it as --cache"));
+
+    let state = folder.file("twin.json.gz");
+    drop(fork(with_state(&state)));
+    let as_cache = TwinConfig {
+        cache: Some(state),
+        ..config()
+    };
+    assert!(refused(as_cache).contains("continue it with --state"));
 }

@@ -6,10 +6,11 @@
 //! close no ledger and record no meta, except twin_mine and twin_warp, which
 //! close empty ledgers.
 
-use crate::bundle::{Event, Journal};
-use crate::chain::{self, sha256, Chain, ClosedLedger};
+use crate::bundle::Event;
+use crate::chain::{self, sha256, ClosedLedger};
 use crate::impersonate::{code_hash, Actor, Actors, Impersonation};
 use crate::network::Settings;
+use crate::session::Session;
 use crate::state::{describe_key, Mark, Overlay, StoredEntry, View};
 use crate::{simulate, LedgerState, Twin, XDR_LIMITS};
 use anyhow::{anyhow, bail, Context, Result};
@@ -44,19 +45,10 @@ const AUTHORIZED_FLAG: u32 = 1;
 const TRUSTLINE_CLAWBACK_ENABLED_FLAG: u32 = 4;
 const AUTH_CLAWBACK_ENABLED_FLAG: u32 = 8;
 
-/// A copy of everything twin_revert restores.
-#[derive(Clone)]
-pub(crate) struct Saved {
-    overlay: Overlay,
-    ledger: LedgerState,
-    chain: Chain,
-    journal: Journal,
-}
-
 #[derive(Default)]
 pub(crate) struct Snapshots {
     next: u64,
-    saved: BTreeMap<u64, Saved>,
+    saved: BTreeMap<u64, Session>,
 }
 
 impl Snapshots {
@@ -877,12 +869,7 @@ impl Twin {
     /// and returns an id for twin_revert.
     pub fn snapshot(&self) -> Value {
         let _writer = self.writer.lock().unwrap();
-        let saved = Saved {
-            overlay: self.overlay.read().unwrap().clone(),
-            ledger: self.ledger(),
-            chain: self.chain.read().unwrap().clone(),
-            journal: self.journal.read().unwrap().clone(),
-        };
+        let saved = self.session();
         let mut snapshots = self.snapshots.lock().unwrap();
         snapshots.next += 1;
         let id = snapshots.next;
@@ -905,6 +892,7 @@ impl Twin {
         *self.chain.write().unwrap() = saved.chain;
         *self.journal.write().unwrap() = saved.journal;
         *self.ledger.write().unwrap() = saved.ledger;
+        self.keep();
         Ok(json!({"reverted": id, "latestLedger": ledger}))
     }
 
@@ -918,6 +906,7 @@ impl Twin {
         }
         let _writer = self.writer.lock().unwrap();
         let added = self.impersonating.write().unwrap().insert(actor);
+        self.keep();
         Ok(json!({"address": address, "impersonating": true, "changed": added}))
     }
 
@@ -925,6 +914,7 @@ impl Twin {
         let actor = address.parse()?;
         let _writer = self.writer.lock().unwrap();
         let removed = self.impersonating.write().unwrap().remove(&actor);
+        self.keep();
         Ok(json!({"address": address, "impersonating": false, "changed": removed}))
     }
 

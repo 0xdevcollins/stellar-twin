@@ -68,6 +68,7 @@ pub unsafe extern "C" fn twin_start(file: *mut u8, len: usize) {
         sequence_offset: SEQUENCE_OFFSET,
         follow: false,
         cache: None,
+        state: None,
         offline: true,
     };
     match Twin::from_cache(config, &file) {

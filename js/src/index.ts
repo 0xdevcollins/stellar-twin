@@ -79,6 +79,8 @@ export interface TwinInfo {
   upstream: string | null;
   /** The file that keeps what Twin copied, if it was started with one. */
   cache: string | null;
+  /** The file that keeps the whole Twin, if it was started with one. */
+  state: string | null;
   offline: boolean;
   networkPassphrase: string;
   protocolVersion: number;

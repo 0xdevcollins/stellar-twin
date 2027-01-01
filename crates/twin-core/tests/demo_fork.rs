@@ -23,6 +23,7 @@ fn config() -> TwinConfig {
         sequence_offset: SEQUENCE_OFFSET,
         follow: true,
         cache: Some(RECORDING.into()),
+        state: None,
         offline: true,
     }
 }

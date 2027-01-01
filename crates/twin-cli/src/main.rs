@@ -73,12 +73,18 @@ struct ForkArgs {
     no_follow: bool,
     /// Keep what Twin copies from the network in this file. If the file
     /// exists, continue the fork it holds: the same ledger, entries and time.
-    /// What you did on the Twin is not kept.
+    /// What you did on the Twin is not kept; see --state.
     #[arg(long, value_name = "FILE")]
     cache: Option<PathBuf>,
-    /// Never use the network: serve what --cache holds. Anything else is
-    /// served as absent, marked unverified, with a warning.
-    #[arg(long, requires = "cache")]
+    /// Keep the whole Twin in this file, with your transactions and changes.
+    /// If the file exists, continue where that Twin stopped. If not, start as
+    /// usual; a --cache given too is then where to start from, and is only
+    /// read.
+    #[arg(long, value_name = "FILE")]
+    state: Option<PathBuf>,
+    /// Never use the network: serve what --cache or --state holds. Anything
+    /// else is served as absent, marked unverified, with a warning.
+    #[arg(long)]
     offline: bool,
     /// Accept signatures from keys that control accounts on mainnet. A
     /// signature made for Twin with such a key could be replayed on mainnet,
@@ -158,13 +164,15 @@ fn fork(args: ForkArgs) -> Result<()> {
             args.port
         );
     }
-    match &args.cache {
-        Some(cache) if args.offline => {
-            tracing::info!("offline, from {}", cache.display());
+    let continued = args.state.as_ref().filter(|state| state.exists());
+    let (continues, file) = (continued.is_some(), continued.or(args.cache.as_ref()));
+    match file {
+        Some(file) if args.offline => {
+            tracing::info!("offline, from {}", file.display());
         }
-        Some(cache) if cache.exists() => tracing::info!(
+        Some(file) if file.exists() => tracing::info!(
             "continuing the fork in {}, with {upstream_url}",
-            cache.display()
+            file.display()
         ),
         _ => tracing::info!("forking {} from {upstream_url}", args.network),
     }
@@ -175,6 +183,7 @@ fn fork(args: ForkArgs) -> Result<()> {
         sequence_offset: SEQUENCE_OFFSET,
         follow: !args.no_follow,
         cache: args.cache,
+        state: args.state,
         offline: args.offline,
     })
     .context("starting the fork")?;
@@ -196,6 +205,10 @@ fn fork(args: ForkArgs) -> Result<()> {
         fork.protocol_version,
         host_protocol()
     );
+    let latest = twin.ledger().sequence;
+    if continues {
+        tracing::info!("continued at ledger {latest}, where that Twin stopped");
+    }
     if args.offline {
         tracing::warn!(
             "offline, Twin cannot tell whether a key controls a mainnet account: do not sign \

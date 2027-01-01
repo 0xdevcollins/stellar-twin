@@ -6,8 +6,12 @@
 //! and the same entries, so nothing is read twice. With `--offline` the file
 //! is all there is, and the network is never asked.
 //!
-//! What was done on the Twin is not kept, only what came from the network.
+//! What was done on the Twin is not in that file, only what came from the
+//! network. `twin fork --state <file>` keeps both, in a file of the same kind
+//! with the session added (crate::session).
 
+use crate::impersonate::Actors;
+use crate::session::{SavedSession, Session};
 use crate::state::{Kept, MainnetCopy, Mark, Served, StoredEntry};
 use crate::upstream::LedgerRecord;
 use crate::XDR_LIMITS;
@@ -19,10 +23,12 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Raised when the file's layout changes, so an old file is refused.
 const FORMAT: u32 = 1;
+/// The same with a session, which a Twin that reads only the first refuses.
+const FORMAT_WITH_SESSION: u32 = 2;
 
 const SAVE_EVERY: Duration = Duration::from_secs(1);
 
@@ -36,6 +42,9 @@ struct Saved {
     fork: LedgerRecord,
     /// Sorted by key.
     entries: Vec<SavedEntry>,
+    /// What was done on the Twin, in a `--state` file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session: Option<SavedSession>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -57,6 +66,7 @@ pub struct Loaded {
     pub network_passphrase: String,
     pub fork: LedgerRecord,
     pub entries: Vec<Kept>,
+    pub session: Option<SavedSession>,
 }
 
 /// Reads a fork from `path`. None if there is no such file.
@@ -73,9 +83,14 @@ pub fn load(path: &Path) -> Result<Option<Loaded>> {
 pub fn read(source: impl Read, name: &str) -> Result<Loaded> {
     let saved: Saved = serde_json::from_reader(BufReader::new(GzDecoder::new(source)))
         .with_context(|| format!("{name} is not a Twin cache"))?;
-    if saved.format != FORMAT {
+    let format = match saved.session {
+        Some(_) => FORMAT_WITH_SESSION,
+        None => FORMAT,
+    };
+    if saved.format != format {
         bail!(
-            "{name} has format {}, and this Twin reads format {FORMAT}; delete it to start a new one",
+            "{name} has format {}, and this Twin reads formats {FORMAT} and \
+             {FORMAT_WITH_SESSION}; delete it to start a new one",
             saved.format
         );
     }
@@ -89,6 +104,7 @@ pub fn read(source: impl Read, name: &str) -> Result<Loaded> {
         network_passphrase: saved.network_passphrase,
         fork: saved.fork,
         entries,
+        session: saved.session,
     })
 }
 
@@ -144,24 +160,30 @@ pub struct Cache {
     network_passphrase: String,
     fork: LedgerRecord,
     copy: Arc<MainnetCopy>,
-    /// The copy's revision that the file holds. None before the first write.
-    saved: Mutex<Option<u64>>,
+    /// What was done on the Twin, and how often that changed. None if the
+    /// file is not to hold it.
+    session: Option<Mutex<(u64, Session, Actors)>>,
+    /// The revisions of the copy and the session that the file holds. None
+    /// before the first write.
+    saved: Mutex<Option<(u64, u64)>>,
 }
 
 impl Cache {
     /// Writes the fork to `path`, and again whenever the copy has grown,
     /// until the result is dropped.
-    pub fn start(
+    pub(crate) fn start(
         path: PathBuf,
         network_passphrase: String,
         fork: LedgerRecord,
         copy: Arc<MainnetCopy>,
+        session: Option<(Session, Actors)>,
     ) -> Result<Arc<Self>> {
         let cache = Arc::new(Self {
             path,
             network_passphrase,
             fork,
             copy,
+            session: session.map(|(session, actors)| Mutex::new((0, session, actors))),
             saved: Mutex::new(None),
         });
         // Now, so a path that cannot be written stops Twin from starting.
@@ -174,18 +196,30 @@ impl Cache {
         Ok(cache)
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
+    /// Takes note of what was done on the Twin, if the file is to hold it.
+    pub(crate) fn note(&self, now: impl FnOnce() -> (Session, Actors)) {
+        if let Some(kept) = &self.session {
+            let mut kept = kept.lock().unwrap();
+            let (session, actors) = now();
+            *kept = (kept.0 + 1, session, actors);
+        }
     }
 
-    /// Writes the file if the copy changed since it was last written.
+    /// Writes the file if what it holds changed since it was last written.
     pub fn save(&self) -> Result<()> {
         let mut saved = self.saved.lock().unwrap();
-        let revision = self.copy.revision();
+        let session = self.session.as_ref().map(|s| s.lock().unwrap().clone());
+        let revision = (
+            self.copy.revision(),
+            session.as_ref().map_or(0, |(revision, ..)| *revision),
+        );
         if *saved == Some(revision) {
             return Ok(());
         }
-        self.write()
+        let session = session
+            .map(|(_, session, actors)| SavedSession::of(&session, &actors))
+            .transpose()?;
+        self.write(session)
             .with_context(|| format!("writing {}", self.path.display()))?;
         *saved = Some(revision);
         Ok(())
@@ -193,9 +227,12 @@ impl Cache {
 
     /// Writes a new file and then moves it into place, so a Twin that is
     /// stopped halfway leaves the old one whole.
-    fn write(&self) -> Result<()> {
+    fn write(&self, session: Option<SavedSession>) -> Result<()> {
         let file = Saved {
-            format: FORMAT,
+            format: match session {
+                Some(_) => FORMAT_WITH_SESSION,
+                None => FORMAT,
+            },
             network_passphrase: self.network_passphrase.clone(),
             fork: self.fork.clone(),
             entries: self
@@ -204,6 +241,7 @@ impl Cache {
                 .iter()
                 .map(SavedEntry::of)
                 .collect::<Result<_>>()?,
+            session,
         };
         if let Some(dir) = self.path.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir)?;
@@ -228,12 +266,17 @@ impl Cache {
 
 fn keep_saving(cache: Weak<Cache>) {
     let mut failed = false;
+    let mut pause = SAVE_EVERY;
     loop {
-        std::thread::sleep(SAVE_EVERY);
+        std::thread::sleep(pause);
         let Some(cache) = cache.upgrade() else {
             return;
         };
-        match cache.save() {
+        let started = Instant::now();
+        let outcome = cache.save();
+        // A big file takes a while to write: then write it less often.
+        pause = SAVE_EVERY.max(started.elapsed() * 5);
+        match outcome {
             Ok(()) => failed = false,
             // Once, not every second.
             Err(e) if !failed => {
@@ -332,7 +375,7 @@ mod tests {
             kept(4, Some(7), Mark::Unverified),
         ];
         let copy = offline(entries.clone());
-        Cache::start(file.0.clone(), "a network".into(), record(), copy).unwrap();
+        Cache::start(file.0.clone(), "a network".into(), record(), copy, None).unwrap();
         let loaded = load(&file.0).unwrap().unwrap();
         assert_eq!(loaded.network_passphrase, "a network");
         assert_eq!(loaded.fork.sequence, FORK);
@@ -352,6 +395,7 @@ mod tests {
             network_passphrase: String::new(),
             fork: record(),
             copy: copy.clone(),
+            session: None,
             saved: Mutex::new(None),
         };
         cache.save().unwrap();
