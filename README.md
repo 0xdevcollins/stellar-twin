@@ -31,14 +31,24 @@ transaction
 [`314bf50f…`](https://stellar.expert/explorer/testnet/tx/314bf50f0ec14e91bbfe95a5ba58dc9608a223fb49b38f05f1f523836d987f75).
 `make verify` checks it.
 
-## Who it is for
+## Who it is for, and what they do with it
 
-Teams that build Soroban contracts or integrations that touch mainnet
-protocols, and want to try a change against real state before they ship:
-rehearse a contract upgrade, test an integration against live pools and
-tokens, or go back to a fork you saved earlier.
+Teams that build on Stellar mainnet and want to see what a change does to real
+contracts and balances before they send it.
 
-Lending teams are one example. The Stellar Development Foundation's
+| You are | You want to know | On Twin | See it |
+|---|---|---|---|
+| A lending or risk team | Who can be liquidated if a price falls, and does the liquidation work? | Post a lower price through the real oracle, read every loan again, and liquidate one through the protocol's own contracts | [The web page](https://0xdevcollins.github.io/stellar-twin/), or `make demo` |
+| A team about to upgrade a contract | What breaks in the contracts that rely on mine? | Act as the real admin account, apply the upgrade, call the contracts around it, then undo it | `make upgrade-demo` |
+| A developer of an app, wallet or script | Does my code work with mainnet's contracts and tokens? | Point the Stellar CLI or JS SDK at Twin, give a test account any balance, and run it | `make deploy-demo`, and the test in [`js/README.md`](js/README.md#example) |
+| A reviewer of a proposed change | Did it really do what they say? | Replay the author's rehearsal and compare every result | `make verify` |
+
+`make demo` and `make upgrade-demo` run offline, on recorded mainnet state. In
+the second, the upgrade of Blend's price oracle names the wrong code. The
+transaction succeeds, so nothing looks wrong, but Blend's main pool no longer
+gets a price for XLM and a borrower cannot take out collateral.
+
+Lending teams have a list to work from. The Stellar Development Foundation's
 [DeFi security standards](https://stellar.org/blog/ecosystem/stellar-defi-security-standards-and-best-practices)
 ask them for checks that Twin can run on mainnet's own state:
 
@@ -48,15 +58,18 @@ ask them for checks that Twin can run on mainnet's own state:
 | Liquidation simulations | The same demo runs a liquidation through Blend's own contracts |
 | Oracle manipulation modeling | `twin_impersonate` the oracle's admin and post a wrong price through the oracle's own contract, as the demo does |
 | A parameter-change review process | Make the change on a Twin first, then post a receipt that reviewers can replay |
-| Rehearsed procedures for emergency action | Practise a pause or an upgrade as the real admin account (`G...` accounts so far), then undo it with `twin_revert` |
+| Rehearsed procedures for emergency action | Practise it as the real admin, then undo it with `twin_revert`, as `make upgrade-demo` does |
 
-Twin helps with these checks. It is not an audit.
+Twin can act as an admin that is an account (`G...`), not yet as one that is a
+contract (`C...`), which the admin of Blend's main pool is. Twin helps with these
+checks. It is not an audit.
 
 ## Where to check each claim
 
 | Claim | Where to check it |
 |---|---|
 | It works: a price crash, a liquidation, its trace and an undo, in one command | `make demo` |
+| It shows what an upgrade breaks before mainnet does | `make upgrade-demo` |
 | You can see how sure it is: every entry carries a mark, and someone else can repeat a rehearsal | `twin_info` at the end of the demo, then `make verify` |
 | It is useful: it runs checks that SDF's security standards ask for | The table above |
 | It finds real risk: one account owes 99.3% of Blend's main pool, and a 60% fall in XLM lets anyone liquidate it and 46 other loans, of 95 | [The web page](https://0xdevcollins.github.io/stellar-twin/), and `make test-web`, which counts all 95 again |
@@ -152,7 +165,10 @@ The demo runs on a fork of mainnet recorded in `demo/mainnet.json.gz`:
 `make demo PAUSE=1` waits after the liquidation, so you can open
 http://127.0.0.1:8000/trace and look through it in a browser.
 
-`make demo-live` runs the same steps on a new fork, at mainnet's latest ledger.
+`make upgrade-demo` is a second demo, on the same recorded fork and with the same
+needs: the upgrade described under "Who it is for".
+
+`make demo-live` runs `make demo`'s steps on a new fork, at mainnet's latest ledger.
 It takes under two minutes and needs internet access to
 `mainnet.sorobanrpc.com`. The borrowers are ones that borrowed in the week
 before 15 December 2026. Their positions come from the fork, so the numbers

@@ -116,14 +116,19 @@ def send(contract, source, fn, *args):
     return tx_hash(err)
 
 
-def send_for(contract, source, fn, *args):
+def signed_for(contract, source, fn, *args):
     """A transaction from `source` for a call another account authorizes:
-    built, simulated, signed by `source` only, and sent. Twin signs the auth
-    entry of an impersonated account itself."""
+    built, simulated, and signed by `source` only."""
     built, _ = stellar(invoke_args(contract, source, fn, args, ["--build-only"]))
     simulated, _ = stellar(["tx", "simulate", "--source-account", source, "--network", "twin"], built)
     signed, _ = stellar(["tx", "sign", "--sign-with-key", source, "--network", "twin"], simulated)
-    _, err = stellar(["tx", "send", "--network", "twin"], signed)
+    return signed
+
+
+def send_for(contract, source, fn, *args):
+    """Sends such a transaction. Twin signs the auth entry of an impersonated
+    account itself. Returns its hash."""
+    _, err = stellar(["tx", "send", "--network", "twin"], signed_for(contract, source, fn, *args))
     return tx_hash(err)
 
 

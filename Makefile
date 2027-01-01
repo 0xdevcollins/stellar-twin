@@ -2,14 +2,19 @@
 # 8000 is taken: make demo TWIN_PORT=8010
 # Set PAUSE=1 to stop before the revert and open the trace page.
 
-.PHONY: demo demo-live docker-demo page deploy-demo verify record-demo test test-web check
+.PHONY: demo upgrade-demo demo-live docker-demo page deploy-demo verify record-demo test test-web check
 
 # A price drop and a Blend liquidation, on the recorded fork of mainnet
 # in demo/. Needs no connection to mainnet.
 demo:
 	TWIN_CACHE=demo/mainnet.json.gz TWIN_OFFLINE=1 ./scripts/price-drop.sh
 
-# The same on a new fork, at mainnet's latest ledger.
+# An upgrade of Blend's price oracle that succeeds and leaves Blend without a
+# price, then undone. On the same recorded fork.
+upgrade-demo:
+	TWIN_STEPS=scripts/bad_upgrade.py TWIN_CACHE=demo/mainnet.json.gz TWIN_OFFLINE=1 ./scripts/price-drop.sh
+
+# make demo on a new fork, at mainnet's latest ledger.
 demo-live:
 	./scripts/price-drop.sh
 

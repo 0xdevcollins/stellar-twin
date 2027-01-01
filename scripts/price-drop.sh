@@ -4,7 +4,8 @@
 # Nothing is sent to mainnet. The steps are in scripts/price_drop.py.
 #
 # `make demo` runs it on the recorded fork in demo/, without mainnet;
-# `make demo-live` runs it on a new fork.
+# `make demo-live` runs it on a new fork. `make upgrade-demo` starts Twin the
+# same way, for the steps in scripts/bad_upgrade.py.
 #
 # Needs: Rust (cargo), the Stellar CLI and python3; a new fork also needs
 # internet access to mainnet.sorobanrpc.com. Settings:
@@ -13,6 +14,7 @@
 #   TWIN_OFFLINE=1       use only what TWIN_CACHE holds
 #   TWIN_BUNDLE=<file>   save a bundle of the rehearsal, for a receipt
 #   TWIN_BIN=<file>      a twin that is built already
+#   TWIN_STEPS=<file>    run another demo: make upgrade-demo sets this
 #   PAUSE=1              wait before the revert, to look at the trace page
 set -euo pipefail
 
@@ -59,4 +61,4 @@ done
 sed 's/\x1b\[[0-9;]*m//g' "$LOG" | grep -v '  ([0-9]*) '
 stellar network add twin --rpc-url "$TWIN_URL" --network-passphrase "$PASSPHRASE"
 
-python3 scripts/price_drop.py
+python3 "${TWIN_STEPS:-scripts/price_drop.py}"

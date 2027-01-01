@@ -21,6 +21,11 @@ and a Blend borrower's position liquidated, traced and reverted
 `make demo-live` runs the same on a new fork, which needs internet access to
 `mainnet.sorobanrpc.com`.
 
+`make upgrade-demo` is a second demo on the same recorded fork, also offline: an
+upgrade of Blend's price oracle, as the oracle's admin, that succeeds and leaves
+Blend without a price (`scripts/bad_upgrade.py`, which uses `price_drop.py`'s
+helpers and the same launcher).
+
 ## Other checks
 
 These need that access too.
@@ -56,8 +61,8 @@ against `make demo`'s numbers, then builds and tests the web page. It needs Node
 demo's numbers change, change them in `js/test/web/engine.test.mjs` too. The
 plain `cargo` commands above skip that crate.
 
-`.github/workflows/checks.yml` runs `make check`, `make test`, `make test-web` and
-`make demo` on every push to GitHub. `.github/workflows/pages.yml` runs
+`.github/workflows/checks.yml` runs `make check`, `make test`, `make test-web`,
+`make demo` and `make upgrade-demo` on every push to GitHub. `.github/workflows/pages.yml` runs
 `make test-web` on every push to `main`, then publishes `target/page/` at
 https://0xdevcollins.github.io/stellar-twin/.
 
