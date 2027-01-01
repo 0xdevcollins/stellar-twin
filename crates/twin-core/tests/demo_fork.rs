@@ -24,6 +24,7 @@ fn config() -> TwinConfig {
         follow: true,
         cache: Some(RECORDING.into()),
         state: None,
+        horizon: None,
         offline: true,
     }
 }

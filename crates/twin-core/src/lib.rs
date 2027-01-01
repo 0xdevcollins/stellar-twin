@@ -4,6 +4,7 @@
 //! The JSON-RPC server lives in `stellar-twin-rpc`.
 
 pub mod apply;
+pub mod books;
 pub mod bundle;
 pub mod cache;
 pub mod chain;
@@ -12,6 +13,7 @@ pub mod conformance;
 pub mod events;
 pub mod follow;
 pub mod friendbot;
+pub mod horizon;
 pub mod impersonate;
 pub mod network;
 mod platform;
@@ -23,8 +25,10 @@ pub mod trace;
 pub mod upstream;
 
 use anyhow::{anyhow, bail, Context, Result};
+use books::{Book, Pair, Source};
 use chain::Chain;
 use follow::ForkHistory;
+use horizon::Horizon;
 use platform::real_time;
 use serde_json::{json, Value};
 use session::{SavedSession, Session};
@@ -73,6 +77,9 @@ pub struct TwinConfig {
     /// exists, continue from it; otherwise start as without it, from `cache`
     /// if that is given, which is then only read.
     pub state: Option<PathBuf>,
+    /// Where to read which offers are on the network's order books: a
+    /// Horizon. The network's public one if None.
+    pub horizon: Option<String>,
     /// Never use the network: serve what `cache` or `state` holds and nothing
     /// else.
     pub offline: bool,
@@ -220,6 +227,7 @@ impl Twin {
             passphrase,
             record,
             entries,
+            books,
             resumed,
             session,
         } = start;
@@ -257,8 +265,19 @@ impl Twin {
         if follow {
             follow::start(&history, &config.upstream_url)?;
         }
-        let copy = Arc::new(MainnetCopy::new(upstream.clone(), history, config.strict));
+        let source = if config.offline {
+            Source::File
+        } else {
+            let url = config.horizon.as_deref();
+            match url.or_else(|| horizon::default_url(&passphrase)) {
+                Some(url) => Source::Horizon(Box::new(Horizon::new(url)?)),
+                None => Source::Nowhere,
+            }
+        };
+        let copy = MainnetCopy::new(upstream.clone(), history, config.strict).with_books(source);
+        let copy = Arc::new(copy);
         copy.restore(entries);
+        copy.books().restore(books);
         let (session, impersonating) = match session {
             Some(saved) => saved
                 .restore(&fork)
@@ -387,8 +406,9 @@ impl Twin {
     pub fn send_transaction(&self, envelope: TransactionEnvelope) -> Result<SendOutcome> {
         let frame = apply::frame::Frame::new(envelope, self.network_id)?;
         let hash = frame.hash;
-        if let Some(why) = apply::classic::unsupported(&frame) {
-            return Ok(SendOutcome::Refused(why));
+        let mut ops = frame.operations().iter();
+        if !self.copy.has_books() && ops.any(|op| !apply::classic::trades(&op.body).is_empty()) {
+            return Ok(SendOutcome::Refused(books::no_source().into()));
         }
 
         let _writer = self.writer.lock().unwrap();
@@ -399,6 +419,11 @@ impl Twin {
             .map_err(|_| anyhow!("internal error: bad ledger hash"))?;
         let close_time = latest.now()?;
         let view = self.view();
+        if frame.is_classic() {
+            let ops = frame.operations().iter();
+            let reads = ops.flat_map(|op| apply::classic::reads(op, &frame.op_source(op)));
+            view.warm(reads.collect())?;
+        }
         let settings = network::Settings::load(&view)?;
         let impersonating = self.impersonating();
         let impersonation = self.impersonation();
@@ -409,6 +434,7 @@ impl Twin {
             close_time,
             base_fee: parent.base_fee,
             base_reserve: parent.base_reserve,
+            pool_flags: apply::pool_flags(&parent),
             impersonating: &impersonating.accounts,
         };
         let checked = match apply::validate::check(&frame, &cx) {
@@ -506,6 +532,10 @@ impl Twin {
             "forkLedger": self.fork.sequence,
             "latestLedger": self.ledger().sequence,
             "upstream": (!self.config.offline).then(|| self.upstream.url()),
+            "horizon": match &self.copy.books().source {
+                Source::Horizon(h) => Some(h.url()),
+                _ => None,
+            },
             "cache": self.config.cache,
             "state": self.config.state,
             "offline": self.config.offline,
@@ -549,6 +579,7 @@ struct Start {
     record: LedgerRecord,
     /// What is known of the fork already.
     entries: Vec<Kept>,
+    books: Vec<(Pair, Book)>,
     /// It is a fork an earlier Twin made.
     resumed: bool,
     /// What was done on it.
@@ -592,6 +623,7 @@ impl Start {
             upstream,
             passphrase: network.passphrase,
             entries,
+            books: Vec::new(),
             resumed: false,
             session: None,
         })
@@ -618,6 +650,7 @@ impl Start {
             passphrase: loaded.network_passphrase,
             record: loaded.fork,
             entries: loaded.entries,
+            books: loaded.books,
             resumed: true,
             session: loaded.session,
         })

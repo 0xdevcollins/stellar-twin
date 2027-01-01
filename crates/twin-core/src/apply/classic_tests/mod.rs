@@ -4,14 +4,16 @@ use super::frame::Frame;
 use super::modules::Modules;
 use super::validate::{self, account_key, Context};
 use super::{apply, classic, Closed, Closing};
-use crate::follow::ForkHistory;
 use crate::network::Settings;
 use crate::state::{MainnetCopy, Mark, Overlay, StoredEntry, View};
-use crate::upstream::Upstream;
 use ed25519_dalek::{Signer as _, SigningKey};
 use soroban_env_host::xdr::*;
 use std::collections::BTreeSet;
 use std::sync::Arc;
+
+mod accounts;
+mod balances;
+mod trading;
 
 const NETWORK: [u8; 32] = [7; 32];
 const LEDGER: u32 = 1_000;
@@ -99,11 +101,13 @@ fn line(n: u8, a: &Asset, balance: i64, limit: i64, flags: u32) -> TrustLineEntr
     }
 }
 
-/// The ledger before the transaction. Every account and trustline key the
-/// tests can read is in the overlay, absent if not set, so nothing is
-/// fetched upstream.
+/// The ledger before the transaction. Every account, trustline and pool key
+/// the tests can read is in the overlay, absent if not set. Reading any other
+/// is an error.
 struct World {
     overlay: Overlay,
+    /// Entries of the copy underneath, as if the network had them.
+    network: Vec<LedgerEntry>,
 }
 
 impl World {
@@ -111,6 +115,7 @@ impl World {
     fn new() -> Self {
         let mut w = World {
             overlay: Overlay::new(),
+            network: Vec::new(),
         };
         w.set_account(account(1, 100 * XLM));
         w.set_account(account(2, 100 * XLM));
@@ -159,28 +164,64 @@ impl World {
 
     fn view(&self) -> View {
         let mut overlay = self.overlay.clone();
+        let pool = pool_id();
+        let mut keys = vec![LedgerKey::LiquidityPool(LedgerKeyLiquidityPool {
+            liquidity_pool_id: pool.clone(),
+        })];
         for n in 1..=9 {
-            let mut keys = vec![account_key(&id(n))];
-            for issuer in [3, 6] {
-                keys.push(tl_key(n, &asset(issuer)));
-            }
-            for k in keys {
-                if !overlay.contains_key(&k) {
-                    overlay.insert(k, None);
-                }
+            keys.extend([account_key(&id(n)), share_key(n, &pool)]);
+            keys.extend([3, 6].map(|issuer| tl_key(n, &asset(issuer))));
+        }
+        for k in keys {
+            if !overlay.contains_key(&k) {
+                overlay.insert(k, None);
             }
         }
-        let upstream = Arc::new(Upstream::new("http://127.0.0.1:9").unwrap());
-        View::new(
-            overlay,
-            Arc::new(MainnetCopy::new(
-                upstream,
-                Arc::new(ForkHistory::new(LEDGER, false)),
-                false,
-            )),
-            false,
-        )
+        let network = self.network.iter().map(|e| {
+            let stored = StoredEntry {
+                entry: Arc::new(e.clone()),
+                live_until: None,
+                mark: Mark::Exact,
+            };
+            (e.to_key(), Some(stored))
+        });
+        let copy = MainnetCopy::recorded(LEDGER, network);
+        View::new(overlay, Arc::new(copy), false)
     }
+
+    /// The ledger after a transaction, for another account's next one.
+    fn after(&self, out: &Out) -> World {
+        let mut overlay = self.overlay.clone();
+        for (key, entry) in &out.closed().writes {
+            overlay.insert(key.clone(), entry.clone());
+        }
+        World {
+            overlay,
+            network: self.network.clone(),
+        }
+    }
+}
+
+/// The pool that trades lumens and USD.
+fn pool_parameters() -> LiquidityPoolConstantProductParameters {
+    LiquidityPoolConstantProductParameters {
+        asset_a: Asset::Native,
+        asset_b: usd(),
+        fee: 30,
+    }
+}
+
+fn pool_id() -> PoolId {
+    let parameters = LiquidityPoolParameters::LiquidityPoolConstantProduct(pool_parameters());
+    let xdr = parameters.to_xdr(Limits::none()).unwrap();
+    PoolId(Hash(crate::chain::sha256(&xdr)))
+}
+
+fn share_key(n: u8, pool: &PoolId) -> LedgerKey {
+    LedgerKey::Trustline(LedgerKeyTrustLine {
+        account_id: id(n),
+        asset: TrustLineAsset::PoolShare(pool.clone()),
+    })
 }
 
 fn op(body: OperationBody) -> Operation {
@@ -363,6 +404,10 @@ fn inner_ops(r: &TransactionResultResult) -> Vec<OperationResult> {
 }
 
 fn run_as(world: &World, env: TransactionEnvelope, impersonating: &[u8]) -> Out {
+    try_run(world, env, impersonating).unwrap()
+}
+
+fn try_run(world: &World, env: TransactionEnvelope, impersonating: &[u8]) -> anyhow::Result<Out> {
     let view = world.view();
     let settings = settings();
     let frame = Frame::new(env, NETWORK).unwrap();
@@ -374,11 +419,12 @@ fn run_as(world: &World, env: TransactionEnvelope, impersonating: &[u8]) -> Out 
         close_time: CLOSE,
         base_fee: BASE_FEE,
         base_reserve: RESERVE,
+        pool_flags: 0,
         impersonating: &impersonating,
     };
-    let checked = match validate::check(&frame, &cx).unwrap() {
+    let checked = match validate::check(&frame, &cx)? {
         Ok(c) => c,
-        Err(rejection) => return Out::Rejected(rejection.result),
+        Err(rejection) => return Ok(Out::Rejected(rejection.result)),
     };
     let header = LedgerHeader {
         ledger_version: 23,
@@ -402,9 +448,8 @@ fn run_as(world: &World, env: TransactionEnvelope, impersonating: &[u8]) -> Out 
             impersonation: None,
             placement: None,
         },
-    )
-    .unwrap();
-    Out::Applied(Box::new(closed))
+    )?;
+    Ok(Out::Applied(Box::new(closed)))
 }
 
 fn run(world: &World, env: TransactionEnvelope) -> Out {
@@ -1123,44 +1168,4 @@ fn a_v0_envelope_is_taken_as_v1() {
     assert!(matches!(frame.envelope, TransactionEnvelope::Tx(_)));
     assert_eq!(frame.hash, hash);
     assert_eq!(frame.tx, t);
-}
-
-#[test]
-fn unsupported_names_the_first_operation_twin_does_not_apply() {
-    let frame = |ops: Vec<Operation>| Frame::new(signed(tx(1, ops), &[]), NETWORK).unwrap();
-    let manage_data = op(OperationBody::ManageData(ManageDataOp {
-        data_name: String64("k".try_into().unwrap()),
-        data_value: None,
-    }));
-    let why =
-        classic::unsupported(&frame(vec![pay(2, Asset::Native, 1), manage_data.clone()])).unwrap();
-    assert!(why.starts_with("ManageData (operation 2 of 2) is not supported by Twin yet."));
-    assert!(why.contains("CreateAccount, Payment and ChangeTrust"));
-
-    let pool = op(OperationBody::ChangeTrust(ChangeTrustOp {
-        line: ChangeTrustAsset::PoolShare(LiquidityPoolParameters::LiquidityPoolConstantProduct(
-            LiquidityPoolConstantProductParameters {
-                asset_a: Asset::Native,
-                asset_b: usd(),
-                fee: 30,
-            },
-        )),
-        limit: 1,
-    }));
-    assert!(classic::unsupported(&frame(vec![pool]))
-        .unwrap()
-        .starts_with("ChangeTrust to a liquidity pool share"));
-    assert!(classic::unsupported(&frame(vec![
-        create(4, XLM),
-        pay(2, Asset::Native, 1),
-        trust(&usd(), 1)
-    ]))
-    .is_none());
-
-    // A Soroban operation mixed in is left to the checks.
-    let extend = op(OperationBody::ExtendFootprintTtl(ExtendFootprintTtlOp {
-        ext: ExtensionPoint::V0,
-        extend_to: 1,
-    }));
-    assert!(classic::unsupported(&frame(vec![manage_data, extend])).is_none());
 }

@@ -45,22 +45,19 @@ pub fn run(args: Args) -> Result<()> {
 
 fn print(report: &Report) {
     println!(
-        "ledgers {} to {}: {} transactions, {} of kinds Twin applies",
-        report.first_ledger,
-        report.last_ledger,
-        report.transactions,
-        report.transactions - report.unsupported
+        "ledgers {} to {}: {} transactions",
+        report.first_ledger, report.last_ledger, report.transactions
     );
     println!(
-        "\n{:<32} {:>9} {:>9} {:>8} {:>6} {:>8}",
+        "\n{:<33} {:>8} {:>9} {:>8} {:>6} {:>8}",
         "", "in range", "replayed", "matched", "fees", "skipped"
     );
     for kind in Kind::ALL {
         let of_kind = || report.replayed.iter().filter(move |r| r.kind == kind);
         println!(
-            "{:<32} {:>9} {:>9} {:>8} {:>6} {:>8}",
+            "{:<33} {:>8} {:>9} {:>8} {:>6} {:>8}",
             kind.describe(),
-            report.applicable.get(&kind).unwrap_or(&0),
+            report.kinds.get(&kind).unwrap_or(&0),
             of_kind().count(),
             of_kind().filter(|r| r.differences.is_empty()).count(),
             of_kind().filter(|r| r.fee_differences.is_empty()).count(),

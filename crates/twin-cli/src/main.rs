@@ -57,6 +57,11 @@ struct ForkArgs {
     /// for the network.
     #[arg(long, env = "TWIN_RPC")]
     rpc: Option<String>,
+    /// The Horizon to read from which offers are on the network's order
+    /// books; Stellar RPC cannot list them. Used only when a transaction
+    /// trades on a book. Defaults to the network's public one.
+    #[arg(long, env = "TWIN_HORIZON", value_name = "URL")]
+    horizon: Option<String>,
     /// Address to listen on. Cheat methods have no authentication, so Twin
     /// listens on localhost unless you change this.
     #[arg(long, default_value = "127.0.0.1")]
@@ -184,6 +189,7 @@ fn fork(args: ForkArgs) -> Result<()> {
         follow: !args.no_follow,
         cache: args.cache,
         state: args.state,
+        horizon: args.horizon,
         offline: args.offline,
     })
     .context("starting the fork")?;

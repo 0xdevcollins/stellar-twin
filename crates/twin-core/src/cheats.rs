@@ -1088,7 +1088,7 @@ pub fn parse_asset(s: &str) -> Result<Asset> {
     })
 }
 
-fn asset_name(asset: &Asset) -> String {
+pub(crate) fn asset_name(asset: &Asset) -> String {
     let code = |c: &[u8]| {
         String::from_utf8_lossy(c)
             .trim_end_matches('\0')

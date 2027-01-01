@@ -4,7 +4,11 @@
 //! that alters a result fails here.
 
 use stellar_twin_core::bundle::{Bundle, Step};
-use stellar_twin_core::xdr::{ReadXdr, TransactionEnvelope};
+use stellar_twin_core::xdr::{
+    ClaimAtom, ManageBuyOfferResult, OperationResult, OperationResultTr,
+    PathPaymentStrictReceiveResult, PathPaymentStrictSendResult, ReadXdr, TransactionEnvelope,
+    TransactionResultResult,
+};
 use stellar_twin_core::XDR_LIMITS;
 
 fn liquidation() -> Bundle {
@@ -17,6 +21,46 @@ fn a_recorded_liquidation_replays_to_the_same_results() {
     let replay = bundle.replay().unwrap();
     assert_eq!(replay.outcomes.len(), 3);
     assert_eq!(replay.outcomes, bundle.results);
+}
+
+/// Ten transactions of 1 January 2027 on a fork of mainnet: offers, and
+/// path payments through its order books and liquidity pools, among others.
+/// The bundle has the offers they met, as they were.
+#[test]
+fn recorded_trades_replay_to_the_same_results() {
+    let bundle: Bundle = serde_json::from_str(include_str!("data/trades.json")).unwrap();
+    let replay = bundle.replay().unwrap();
+    assert_eq!(replay.outcomes.len(), 10);
+    assert_eq!(replay.outcomes, bundle.results);
+    let (mut offers, mut pools) = (0, 0);
+    for outcome in &replay.outcomes {
+        let meta = outcome.decode().unwrap();
+        let TransactionResultResult::TxSuccess(ops) = meta.result.result.result else {
+            continue;
+        };
+        for op in ops.iter() {
+            use OperationResultTr as R;
+            let atoms = match op {
+                OperationResult::OpInner(R::PathPaymentStrictSend(
+                    PathPaymentStrictSendResult::Success(s),
+                )) => &s.offers,
+                OperationResult::OpInner(R::PathPaymentStrictReceive(
+                    PathPaymentStrictReceiveResult::Success(s),
+                )) => &s.offers,
+                OperationResult::OpInner(R::ManageBuyOffer(ManageBuyOfferResult::Success(s))) => {
+                    &s.offers_claimed
+                }
+                _ => continue,
+            };
+            for atom in atoms.iter() {
+                match atom {
+                    ClaimAtom::LiquidityPool(_) => pools += 1,
+                    _ => offers += 1,
+                }
+            }
+        }
+    }
+    assert!(offers > 0 && pools > 0, "{offers} offers, {pools} pools");
 }
 
 /// Receipt 1 on testnet names this file and holds these hashes, and a receipt

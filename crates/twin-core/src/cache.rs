@@ -10,15 +10,16 @@
 //! network. `twin fork --state <file>` keeps both, in a file of the same kind
 //! with the session added (crate::session).
 
+use crate::books::{Book, Entry, Pair};
 use crate::impersonate::Actors;
 use crate::session::{SavedSession, Session};
 use crate::state::{Kept, MainnetCopy, Mark, Served, StoredEntry};
 use crate::upstream::LedgerRecord;
 use crate::XDR_LIMITS;
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use flate2::{read::GzDecoder, write::GzEncoder, Compression};
 use serde::{Deserialize, Serialize};
-use soroban_env_host::xdr::{LedgerEntry, LedgerKey, ReadXdr, WriteXdr};
+use soroban_env_host::xdr::{Asset, LedgerEntry, LedgerKey, Price, ReadXdr, WriteXdr};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
@@ -27,8 +28,9 @@ use std::time::{Duration, Instant};
 
 /// Raised when the file's layout changes, so an old file is refused.
 const FORMAT: u32 = 1;
-/// The same with a session, which a Twin that reads only the first refuses.
-const FORMAT_WITH_SESSION: u32 = 2;
+/// The same with a session or order books, which a Twin that reads only the
+/// first refuses.
+const FORMAT_WITH_MORE: u32 = 2;
 
 const SAVE_EVERY: Duration = Duration::from_secs(1);
 
@@ -42,6 +44,9 @@ struct Saved {
     fork: LedgerRecord,
     /// Sorted by key.
     entries: Vec<SavedEntry>,
+    /// The order books read, in the order of their assets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    books: Vec<SavedBook>,
     /// What was done on the Twin, in a `--state` file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     session: Option<SavedSession>,
@@ -61,11 +66,25 @@ struct SavedEntry {
     read_at: u32,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SavedBook {
+    /// Asset, base64.
+    selling: String,
+    buying: String,
+    /// Each offer's ID, seller and price (numerator and denominator), best
+    /// first.
+    offers: Vec<(i64, String, i32, i32)>,
+    /// These are all the offers there were at the fork, and no others.
+    proven: bool,
+}
+
 /// A fork read back from disk.
 pub struct Loaded {
     pub network_passphrase: String,
     pub fork: LedgerRecord,
     pub entries: Vec<Kept>,
+    pub books: Vec<(Pair, Book)>,
     pub session: Option<SavedSession>,
 }
 
@@ -83,14 +102,11 @@ pub fn load(path: &Path) -> Result<Option<Loaded>> {
 pub fn read(source: impl Read, name: &str) -> Result<Loaded> {
     let saved: Saved = serde_json::from_reader(BufReader::new(GzDecoder::new(source)))
         .with_context(|| format!("{name} is not a Twin cache"))?;
-    let format = match saved.session {
-        Some(_) => FORMAT_WITH_SESSION,
-        None => FORMAT,
-    };
+    let format = format_of(&saved);
     if saved.format != format {
         bail!(
             "{name} has format {}, and this Twin reads formats {FORMAT} and \
-             {FORMAT_WITH_SESSION}; delete it to start a new one",
+             {FORMAT_WITH_MORE}; delete it to start a new one",
             saved.format
         );
     }
@@ -100,12 +116,60 @@ pub fn read(source: impl Read, name: &str) -> Result<Loaded> {
         .map(SavedEntry::decode)
         .collect::<Result<_>>()
         .with_context(|| format!("reading {name}"))?;
+    let books = saved
+        .books
+        .iter()
+        .map(SavedBook::decode)
+        .collect::<Result<_>>()
+        .with_context(|| format!("reading {name}"))?;
     Ok(Loaded {
         network_passphrase: saved.network_passphrase,
         fork: saved.fork,
         entries,
+        books,
         session: saved.session,
     })
+}
+
+fn format_of(saved: &Saved) -> u32 {
+    if saved.session.is_some() || !saved.books.is_empty() {
+        FORMAT_WITH_MORE
+    } else {
+        FORMAT
+    }
+}
+
+impl SavedBook {
+    fn of((selling, buying): &Pair, book: &Book) -> Result<Self> {
+        let offer = |o: &Entry| (o.id, o.seller.to_string(), o.price.n, o.price.d);
+        Ok(Self {
+            selling: selling.to_xdr_base64(XDR_LIMITS)?,
+            buying: buying.to_xdr_base64(XDR_LIMITS)?,
+            offers: book.offers.iter().map(offer).collect(),
+            proven: book.proven,
+        })
+    }
+
+    fn decode(&self) -> Result<(Pair, Book)> {
+        let asset = |xdr| Asset::from_xdr_base64(xdr, XDR_LIMITS).context("decoding an asset");
+        let offer = |(id, seller, n, d): &(i64, String, i32, i32)| {
+            if *n <= 0 || *d <= 0 {
+                bail!("offer {id} has no valid price");
+            }
+            Ok(Entry {
+                id: *id,
+                seller: seller
+                    .parse()
+                    .map_err(|_| anyhow!("{seller} is not an account"))?,
+                price: Price { n: *n, d: *d },
+            })
+        };
+        let book = Book {
+            offers: self.offers.iter().map(offer).collect::<Result<_>>()?,
+            proven: self.proven,
+        };
+        Ok(((asset(&self.selling)?, asset(&self.buying)?), book))
+    }
 }
 
 impl SavedEntry {
@@ -228,11 +292,8 @@ impl Cache {
     /// Writes a new file and then moves it into place, so a Twin that is
     /// stopped halfway leaves the old one whole.
     fn write(&self, session: Option<SavedSession>) -> Result<()> {
-        let file = Saved {
-            format: match session {
-                Some(_) => FORMAT_WITH_SESSION,
-                None => FORMAT,
-            },
+        let mut file = Saved {
+            format: FORMAT,
             network_passphrase: self.network_passphrase.clone(),
             fork: self.fork.clone(),
             entries: self
@@ -241,8 +302,16 @@ impl Cache {
                 .iter()
                 .map(SavedEntry::of)
                 .collect::<Result<_>>()?,
+            books: self
+                .copy
+                .books()
+                .kept()
+                .iter()
+                .map(|(pair, book)| SavedBook::of(pair, book))
+                .collect::<Result<_>>()?,
             session,
         };
+        file.format = format_of(&file);
         if let Some(dir) = self.path.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir)?;
         }

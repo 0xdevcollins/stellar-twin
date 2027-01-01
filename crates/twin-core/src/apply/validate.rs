@@ -38,6 +38,8 @@ pub struct Context<'a> {
     pub close_time: u64,
     pub base_fee: u32,
     pub base_reserve: u32,
+    /// What the network has disabled about liquidity pools.
+    pub pool_flags: u32,
     /// Accounts Twin signs for: a check against their signers passes
     /// without using any of the transaction's signatures.
     pub impersonating: &'a BTreeSet<AccountId>,
@@ -455,7 +457,7 @@ fn check_op(
     }
     Ok(match data {
         Some(data) => op_rules(op, cx.settings, data, diag),
-        None => classic::check_op(op, &op_source_id),
+        None => classic::check_op(op, &op_source_id, cx.pool_flags),
     })
 }
 
@@ -472,11 +474,28 @@ fn signed(
 }
 
 /// The threshold an operation's source must meet, as an index into its
-/// thresholds (1 low, 2 medium). Of the operations Twin applies, only
-/// ExtendFootprintTTL and RestoreFootprint need the low one.
+/// thresholds: 1 low, 2 medium, 3 high (getThresholdLevel).
 fn threshold_level(body: &OperationBody) -> usize {
+    use OperationBody as B;
     match body {
-        OperationBody::ExtendFootprintTtl(_) | OperationBody::RestoreFootprint(_) => 1,
+        B::AllowTrust(_)
+        | B::SetTrustLineFlags(_)
+        | B::BumpSequence(_)
+        | B::ClaimClaimableBalance(_)
+        | B::Inflation
+        | B::ExtendFootprintTtl(_)
+        | B::RestoreFootprint(_) => 1,
+        B::AccountMerge(_) => 3,
+        // Changing who controls an account takes those who control it.
+        B::SetOptions(o)
+            if o.master_weight.is_some()
+                || o.low_threshold.is_some()
+                || o.med_threshold.is_some()
+                || o.high_threshold.is_some()
+                || o.signer.is_some() =>
+        {
+            3
+        }
         _ => 2,
     }
 }
@@ -905,7 +924,8 @@ fn seq_ext(account: &AccountEntry) -> (u32, u64) {
     (0, 0)
 }
 
-fn frozen_keys(settings: &Settings) -> HashSet<LedgerKey> {
+/// The entries the network has frozen.
+pub fn frozen_keys(settings: &Settings) -> Vec<LedgerKey> {
     settings
         .frozen_keys
         .iter()

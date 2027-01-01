@@ -404,6 +404,7 @@ mod tests {
             follow: false,
             cache: None,
             state: None,
+            horizon: None,
             offline: true,
         };
         let twin = Arc::new(Twin::from_cache(config, recording).unwrap());

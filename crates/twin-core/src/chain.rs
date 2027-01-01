@@ -197,15 +197,20 @@ pub fn close_ledger(
     close_time: u64,
     txs: Vec<AppliedTx>,
     fees_collected: i64,
+    id_pool: u64,
     live_soroban_state_size: u64,
 ) -> Result<(LedgerHeaderHistoryEntry, LedgerCloseMeta)> {
+    let after = LedgerHeader {
+        fee_pool: previous.fee_pool.saturating_add(fees_collected),
+        id_pool,
+        ..previous.clone()
+    };
     close_at(
-        previous,
+        after,
         previous_hash,
         previous.ledger_seq + 1,
         close_time,
         txs,
-        fees_collected,
         live_soroban_state_size,
     )
 }
@@ -220,30 +225,30 @@ pub fn close_empty(
     live_soroban_state_size: u64,
 ) -> Result<(LedgerHeaderHistoryEntry, LedgerCloseMeta)> {
     close_at(
-        previous,
+        previous.clone(),
         previous_hash,
         sequence,
         close_time,
         Vec::new(),
-        0,
         live_soroban_state_size,
     )
 }
 
+/// Closes a ledger on top of the one whose header `header` was, which the
+/// caller has given the totals it has now.
 fn close_at(
-    previous: &LedgerHeader,
+    mut header: LedgerHeader,
     previous_hash: [u8; 32],
     sequence: u32,
     close_time: u64,
     txs: Vec<AppliedTx>,
-    fees_collected: i64,
     live_soroban_state_size: u64,
 ) -> Result<(LedgerHeaderHistoryEntry, LedgerCloseMeta)> {
     let envelopes: Vec<(TransactionEnvelope, bool)> = txs
         .iter()
         .map(|t| (t.envelope.clone(), t.is_soroban))
         .collect();
-    let tx_set = tx_set(previous_hash, i64::from(previous.base_fee), &envelopes)?;
+    let tx_set = tx_set(previous_hash, i64::from(header.base_fee), &envelopes)?;
     let results = TransactionResultSet {
         results: txs
             .iter()
@@ -252,7 +257,6 @@ fn close_at(
             .try_into()?,
     };
 
-    let mut header = previous.clone();
     header.previous_ledger_hash = Hash(previous_hash);
     header.ledger_seq = sequence;
     header.scp_value = StellarValue {
@@ -263,7 +267,6 @@ fn close_at(
         ext: StellarValueExt::Basic,
     };
     header.tx_set_result_hash = Hash(xdr_hash(&results)?);
-    header.fee_pool = header.fee_pool.saturating_add(fees_collected);
     update_skip_list(&mut header);
     let entry = LedgerHeaderHistoryEntry {
         hash: Hash(xdr_hash(&header)?),
@@ -326,10 +329,10 @@ mod tests {
             ..Default::default()
         };
         let prev_hash = xdr_hash(&prev).unwrap();
-        let (entry, meta) = close_ledger(&prev, prev_hash, 1_000, vec![], 5, 0).unwrap();
+        let (entry, meta) = close_ledger(&prev, prev_hash, 1_000, vec![], 5, 9, 0).unwrap();
         assert_eq!(entry.header.ledger_seq, 101);
         assert_eq!(entry.header.previous_ledger_hash, Hash(prev_hash));
-        assert_eq!(entry.header.fee_pool, 12);
+        assert_eq!((entry.header.fee_pool, entry.header.id_pool), (12, 9));
         assert_eq!(entry.header.scp_value.close_time, TimePoint(1_000));
         assert_eq!(entry.hash, Hash(xdr_hash(&entry.header).unwrap()));
         let LedgerCloseMeta::V2(v2) = meta else {

@@ -6,11 +6,12 @@ use std::path::{Path, PathBuf};
 use stellar_twin_core::simulate::simulate;
 use stellar_twin_core::state::SEQUENCE_OFFSET;
 use stellar_twin_core::xdr::{
-    AccountId, HostFunction, Int128Parts, InvokeContractArgs, InvokeHostFunctionOp,
-    LedgerEntryData, LedgerKey, LedgerKeyAccount, Limits, Memo, Operation, OperationBody,
-    Preconditions, ReadXdr, ScAddress, ScSymbol, ScVal, SequenceNumber, SorobanAuthorizationEntry,
-    SorobanTransactionData, Transaction, TransactionEnvelope, TransactionExt, TransactionMeta,
-    TransactionResult, TransactionV1Envelope, WriteXdr,
+    AccountId, AlphaNum4, Asset, AssetCode4, HostFunction, Int128Parts, InvokeContractArgs,
+    InvokeHostFunctionOp, LedgerEntryData, LedgerKey, LedgerKeyAccount, Limits, Memo, Operation,
+    OperationBody, PathPaymentStrictSendOp, Preconditions, ReadXdr, ScAddress, ScSymbol, ScVal,
+    SequenceNumber, SorobanAuthorizationEntry, SorobanTransactionData, Transaction,
+    TransactionEnvelope, TransactionExt, TransactionMeta, TransactionResult, TransactionV1Envelope,
+    WriteXdr,
 };
 use stellar_twin_core::{SendOutcome, Twin, TwinConfig};
 
@@ -21,6 +22,7 @@ const POOL: &str = "CBAKAZUEJBAFA2DCGBRS2WKJT3FNIMJBHTFL76AY7XMAVEINQNNIQWAO";
 const XLM: &str = "CAS3J7GYLGXMF6TDJBBYYSE3HQ6BBSMLNUQ34T6TZMYMW2EVH34XOWMA";
 /// A mainnet account in the recording: the admin of the oracle.
 const SENDER: &str = "GCJ2RDQLOVNOYBD2LELEGEVIDZ3LRLPHGANVOFJZXTUQHKHVZX2LMRFB";
+const USDC_ISSUER: &str = "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
 
 fn config() -> TwinConfig {
     TwinConfig {
@@ -31,6 +33,7 @@ fn config() -> TwinConfig {
         follow: true,
         cache: Some(RECORDING.into()),
         state: None,
+        horizon: None,
         offline: true,
     }
 }
@@ -50,16 +53,9 @@ fn transfer(
     ext: TransactionExt,
 ) -> TransactionEnvelope {
     let sender: AccountId = SENDER.parse().unwrap();
-    let key = LedgerKey::Account(LedgerKeyAccount {
-        account_id: sender.clone(),
-    });
-    let found = twin.ledger_entries(&[key]).unwrap();
-    let LedgerEntryData::Account(account) = &found[0].as_ref().unwrap().entry.data else {
-        panic!("not an account")
-    };
     let args = [
         ScVal::Address(ScAddress::Contract(POOL.parse().unwrap())),
-        ScVal::Address(ScAddress::Account(sender.clone())),
+        ScVal::Address(ScAddress::Account(sender)),
         ScVal::I128(Int128Parts {
             hi: 0,
             lo: 50_000_000,
@@ -73,9 +69,27 @@ fn transfer(
         }),
         auth: auth.try_into().unwrap(),
     };
+    from_sender(twin, fee, OperationBody::InvokeHostFunction(call), ext)
+}
+
+/// The sender's next transaction, unsigned.
+fn from_sender(
+    twin: &Twin,
+    fee: u32,
+    body: OperationBody,
+    ext: TransactionExt,
+) -> TransactionEnvelope {
+    let sender: AccountId = SENDER.parse().unwrap();
+    let key = LedgerKey::Account(LedgerKeyAccount {
+        account_id: sender.clone(),
+    });
+    let found = twin.ledger_entries(&[key]).unwrap();
+    let LedgerEntryData::Account(account) = &found[0].as_ref().unwrap().entry.data else {
+        panic!("not an account")
+    };
     let operation = Operation {
         source_account: None,
-        body: OperationBody::InvokeHostFunction(call),
+        body,
     };
     TransactionEnvelope::Tx(TransactionV1Envelope {
         tx: Transaction {
@@ -241,4 +255,30 @@ fn a_state_file_and_a_cache_are_not_taken_for_each_other() {
         ..config()
     };
     assert!(refused(as_cache).contains("continue it with --state"));
+}
+
+/// The recording has no order books. A trade then finds no offers, and what
+/// it did cannot be passed on as proof of anything.
+#[test]
+fn a_trade_without_a_known_order_book_cannot_be_bundled() {
+    let twin = fork(config());
+    let issuer: AccountId = USDC_ISSUER.parse().unwrap();
+    let missing = || twin.info().unwrap()["notInCache"].as_u64().unwrap();
+    let before = missing();
+    let swap = OperationBody::PathPaymentStrictSend(PathPaymentStrictSendOp {
+        send_asset: Asset::Native,
+        send_amount: 10_000_000,
+        destination: issuer.clone().into(),
+        dest_asset: Asset::CreditAlphanum4(AlphaNum4 {
+            asset_code: AssetCode4(*b"USDC"),
+            issuer,
+        }),
+        dest_min: 1,
+        path: Default::default(),
+    });
+    let sent = twin.send_transaction(from_sender(&twin, 100, swap, TransactionExt::V0));
+    assert!(matches!(sent.unwrap(), SendOutcome::Pending { .. }));
+    assert!(missing() > before);
+    let refusal = twin.bundle().err().unwrap().to_string();
+    assert!(refusal.contains("which offers sold USDC:"), "{refusal}");
 }

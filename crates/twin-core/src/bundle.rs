@@ -13,7 +13,9 @@
 use crate::apply::frame::Frame;
 use crate::apply::modules::Modules;
 use crate::apply::{self, validate, Closing, Placement};
+use crate::books::Pair;
 use crate::chain::{self, sha256};
+use crate::cheats::asset_name;
 use crate::follow::expires_unseen;
 use crate::impersonate::{Actor, Actors, Impersonation};
 use crate::network::Settings;
@@ -218,6 +220,7 @@ impl Bundle {
                         close_time: *close_time,
                         base_fee: header.base_fee,
                         base_reserve: header.base_reserve,
+                        pool_flags: apply::pool_flags(&header),
                         impersonating: &signers.accounts,
                     };
                     let checked = match validate::check(&frame, &cx) {
@@ -245,6 +248,7 @@ impl Bundle {
                             placement: Some(Placement {
                                 base_fee: header.base_fee.into(),
                                 prng_seed: seed.unwrap_or_default(),
+                                id_pool: header.id_pool,
                             }),
                         },
                     )
@@ -261,7 +265,12 @@ impl Bundle {
                 }
             }
         }
-        Ok(Replay { outcomes, reads })
+        let books = copy.books().kept().into_iter().map(|(pair, _)| pair);
+        Ok(Replay {
+            outcomes,
+            reads,
+            books: books.collect(),
+        })
     }
 
     /// What a reader should know the rehearsal assumed.
@@ -319,6 +328,8 @@ pub struct Replay {
     pub outcomes: Vec<Outcome>,
     /// Every key the transactions read.
     reads: BTreeSet<LedgerKey>,
+    /// Every pair of assets they looked for offers of.
+    books: Vec<Pair>,
 }
 
 impl Recorded {
@@ -488,6 +499,16 @@ impl Twin {
                      signatures, so it cannot be bundled. It differs in: {}",
                     ours.hash,
                     theirs.differences(ours)?.join("; ")
+                );
+            }
+        }
+        for pair in &replay.books {
+            if self.copy.books().known(pair).is_some_and(|b| !b.proven) {
+                bail!(
+                    "Twin cannot prove which offers sold {} for {} at the fork ledger, so a \
+                     bundle of it would prove nothing",
+                    asset_name(&pair.0),
+                    asset_name(&pair.1)
                 );
             }
         }

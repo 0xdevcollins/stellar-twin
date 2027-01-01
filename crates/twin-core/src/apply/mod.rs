@@ -30,8 +30,8 @@ use soroban_env_host::xdr::{
     ContractEvent, ContractEventBody, ContractEventType, ContractEventV0, ContractId,
     ExtensionPoint, Hash, InnerTransactionResult, InnerTransactionResultExt,
     InnerTransactionResultPair, InnerTransactionResultResult, Int128Parts, LedgerEntry,
-    LedgerEntryChange, LedgerEntryChanges, LedgerEntryData, LedgerHeader, LedgerKey, Liabilities,
-    OperationBody, OperationMetaV2, ScAddress, ScSymbol, ScVal, SignerKey,
+    LedgerEntryChange, LedgerEntryChanges, LedgerEntryData, LedgerHeader, LedgerHeaderExt,
+    LedgerKey, Liabilities, OperationBody, OperationMetaV2, ScAddress, ScSymbol, ScVal, SignerKey,
     SorobanTransactionMetaExt, SorobanTransactionMetaExtV1, SorobanTransactionMetaV2,
     SponsorshipDescriptor, TimePoint, TransactionEvent, TransactionEventStage, TransactionMeta,
     TransactionMetaV4, TransactionResult, TransactionResultExt, TransactionResultPair,
@@ -64,6 +64,8 @@ pub struct Placement {
     pub base_fee: i64,
     /// The seed of the host's random number generator.
     pub prng_seed: [u8; 32],
+    /// The last offer ID the network had given out before it.
+    pub id_pool: u64,
 }
 
 /// stellar-core seeds each transaction's random numbers from the hash of the
@@ -94,6 +96,8 @@ struct OpsApplied {
     diagnostics: Vec<soroban_env_host::xdr::DiagnosticEvent>,
     post_apply: Vec<LedgerEntryChange>,
     refunded: i64,
+    /// The last offer ID the network has given out after it.
+    id_pool: u64,
 }
 
 /// Applies a checked transaction in a new ledger.
@@ -152,51 +156,47 @@ pub fn apply(
     let mut changes_before: Vec<LedgerEntryChange> = Vec::new();
     if frame.fee_bump.is_some() {
         let before = load(&w, &fee_key)?;
-        let mut account = account_of(&before)?;
-        remove_pre_auth_signer(&mut account, &frame.hash);
-        let after = put_account(&mut w, &fee_key, &before, account)?;
-        changes_before.extend(changes(&fee_key, Some(&before), Some(&after)));
+        put_account(&mut w, &fee_key, &before, account_of(&before)?)?;
+        let mut touched = vec![(fee_key.clone(), before)];
+        use_up_signer(&mut w, &fee_source, &frame.hash, &mut touched)?;
+        changes_before.extend(changes_since(&w, &touched)?);
     }
     let source_key = account_key(&frame.source());
     let before = load(&w, &source_key)?;
     let mut account = account_of(&before)?;
     account.seq_num = frame.tx.seq_num.clone();
     set_seq_ext(&mut account, seq, close_time);
-    remove_pre_auth_signer(&mut account, &frame.inner_hash);
-    let after = put_account(&mut w, &source_key, &before, account)?;
-    changes_before.extend(changes(&source_key, Some(&before), Some(&after)));
+    put_account(&mut w, &source_key, &before, account)?;
+    let mut touched = vec![(source_key, before)];
+    use_up_signer(&mut w, &frame.source(), &frame.inner_hash, &mut touched)?;
     if is_classic {
         // stellar-core also removes the signer from every operation's
         // source, recording only the accounts that had it.
-        let mut seen = vec![frame.source()];
         for op in frame.operations() {
-            let id = frame.op_source(op);
-            if seen.contains(&id) {
-                continue;
-            }
-            seen.push(id.clone());
-            let key = account_key(&id);
-            let Some(before) = w.get(&key)?.map(|e| (*e.entry).clone()) else {
-                continue;
-            };
-            let mut account = account_of(&before)?;
-            if remove_pre_auth_signer(&mut account, &frame.inner_hash) {
-                let after = put_account(&mut w, &key, &before, account)?;
-                changes_before.extend(changes(&key, Some(&before), Some(&after)));
-            }
+            use_up_signer(
+                &mut w,
+                &frame.op_source(op),
+                &frame.inner_hash,
+                &mut touched,
+            )?;
         }
     }
+    changes_before.extend(changes_since(&w, &touched)?);
 
     // The host's call frames, for twin_trace; none for classic operations.
     let recorder = crate::trace::Recorder::default();
     let mut seed = None;
+    let id_pool = placement.map_or(prev.id_pool, |p| p.id_pool);
     let applied = if is_classic {
         let env = classic::Env {
             network_id,
             base_reserve: prev.base_reserve,
+            close_time,
+            pool_flags: pool_flags(prev),
+            frozen: &validate::frozen_keys(settings),
             memo: &frame.tx.memo,
         };
-        let ops = classic::apply_ops(frame, &mut w, &env)?;
+        let ops = classic::apply_ops(frame, &mut w, &env, id_pool)?;
         OpsApplied {
             code: ops.code,
             op_metas: ops.op_metas,
@@ -204,6 +204,7 @@ pub fn apply(
             diagnostics: Vec::new(),
             post_apply: Vec::new(),
             refunded: 0,
+            id_pool: ops.id_pool,
         }
     } else {
         // The operation, on a copy kept only if it succeeds.
@@ -328,6 +329,7 @@ pub fn apply(
             diagnostics,
             post_apply,
             refunded,
+            id_pool,
         }
     };
     let OpsApplied {
@@ -337,6 +339,7 @@ pub fn apply(
         diagnostics,
         post_apply,
         refunded,
+        id_pool,
     } = applied;
     let successful = matches!(code, InnerTransactionResultResult::TxSuccess(_));
     let fee_charged = charged - refunded;
@@ -395,6 +398,7 @@ pub fn apply(
             is_soroban: !is_classic,
         }],
         fee_charged,
+        id_pool,
         settings.live_state_size,
     )?;
 
@@ -443,6 +447,14 @@ pub fn apply(
         prng_seed: seed,
         writes: w.into_writes(),
     })
+}
+
+/// What the network has disabled about liquidity pools (LedgerHeaderFlags).
+pub fn pool_flags(header: &LedgerHeader) -> u32 {
+    match &header.ext {
+        LedgerHeaderExt::V1(v1) => v1.flags,
+        LedgerHeaderExt::V0 => 0,
+    }
 }
 
 fn load(w: &Working, key: &LedgerKey) -> Result<LedgerEntry> {
@@ -509,30 +521,54 @@ fn set_seq_ext(account: &mut AccountEntry, ledger: u32, time: u64) {
     });
 }
 
-/// Removes a pre-authorized-transaction signer for `hash`, if the account
-/// has one. Whether it had one.
-fn remove_pre_auth_signer(account: &mut AccountEntry, hash: &[u8; 32]) -> bool {
-    let Some(at) = account
-        .signers
-        .iter()
-        .position(|s| s.key == SignerKey::PreAuthTx(Uint256(*hash)))
-    else {
-        return false;
+/// Removes the account's pre-authorized-transaction signer for `hash`, if it
+/// has one, and gives the signer's reserve back to whoever paid it. Adds the
+/// accounts this changes to `touched`, as they were.
+fn use_up_signer(
+    w: &mut Working,
+    id: &AccountId,
+    hash: &[u8; 32],
+    touched: &mut Vec<(LedgerKey, LedgerEntry)>,
+) -> Result<()> {
+    let key = account_key(id);
+    let Some(before) = w.get(&key)?.map(|e| (*e.entry).clone()) else {
+        return Ok(());
     };
-    let mut signers = account.signers.to_vec();
-    signers.remove(at);
-    account.signers = signers.try_into().unwrap_or_default();
-    account.num_sub_entries = account.num_sub_entries.saturating_sub(1);
-    if let AccountEntryExt::V1(v1) = &mut account.ext {
-        if let AccountEntryExtensionV1Ext::V2(v2) = &mut v1.ext {
-            let mut ids = v2.signer_sponsoring_i_ds.to_vec();
-            if at < ids.len() {
-                ids.remove(at);
-            }
-            v2.signer_sponsoring_i_ds = ids.try_into().unwrap_or_default();
+    let mut account = account_of(&before)?;
+    let used = SignerKey::PreAuthTx(Uint256(*hash));
+    let Some(at) = classic::sponsorship::position(&account, &used) else {
+        return Ok(());
+    };
+    let mut put = |w: &mut Working, key: LedgerKey, before: LedgerEntry, account| -> Result<()> {
+        put_account(w, &key, &before, account)?;
+        if !touched.iter().any(|(k, _)| *k == key) {
+            touched.push((key, before));
         }
+        Ok(())
+    };
+    let sponsor = classic::sponsorship::take_off_signer(&mut account, at)?;
+    put(w, key, before, account)?;
+    if let Some(sponsor) = sponsor {
+        let key = account_key(&sponsor);
+        let before = load(w, &key)?;
+        let mut account = account_of(&before)?;
+        classic::sponsorship::stop_sponsoring_one(&mut account)?;
+        put(w, key, before, account)?;
     }
-    true
+    Ok(())
+}
+
+/// The changes from what each of these entries held to what it holds now.
+fn changes_since(
+    w: &Working,
+    touched: &[(LedgerKey, LedgerEntry)],
+) -> Result<Vec<LedgerEntryChange>> {
+    let mut all = Vec::new();
+    for (key, before) in touched {
+        let after = load(w, key)?;
+        all.extend(changes(key, Some(before), Some(&after)));
+    }
+    Ok(all)
 }
 
 /// The native asset's contract, which fee events are attributed to.
