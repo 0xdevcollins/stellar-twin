@@ -63,3 +63,5 @@ jobs:
         run: make demo
       - name: An upgrade that leaves Blend without a price, on the same fork
         run: make upgrade-demo
+      - name: A pause of Blend's main pool as its admin contract
+        run: make pause-demo

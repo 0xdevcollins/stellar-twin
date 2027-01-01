@@ -5,7 +5,8 @@
 #
 # `make demo` runs it on the recorded fork in demo/, without mainnet;
 # `make demo-live` runs it on a new fork. `make upgrade-demo` starts Twin the
-# same way, for the steps in scripts/bad_upgrade.py.
+# same way, for the steps in scripts/bad_upgrade.py, and `make pause-demo` for
+# the ones in scripts/pause_pool.py.
 #
 # Needs: Rust (cargo), the Stellar CLI and python3; a new fork also needs
 # internet access to mainnet.sorobanrpc.com. Settings:
@@ -14,7 +15,7 @@
 #   TWIN_OFFLINE=1       use only what TWIN_CACHE holds
 #   TWIN_BUNDLE=<file>   save a bundle of the rehearsal, for a receipt
 #   TWIN_BIN=<file>      a twin that is built already
-#   TWIN_STEPS=<file>    run another demo: make upgrade-demo sets this
+#   TWIN_STEPS=<file>    run another demo, as make upgrade-demo does
 #   PAUSE=1              wait before the revert, to look at the trace page
 set -euo pipefail
 

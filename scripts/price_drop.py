@@ -104,9 +104,9 @@ def invoke_args(contract, source, fn, args, flags=()):
     return out
 
 
-def read(contract, fn, *args):
+def read(contract, fn, *args, source="whale"):
     """A read-only call: simulated, never sent."""
-    out, _ = stellar(invoke_args(contract, "whale", fn, args, ["--send=no"]))
+    out, _ = stellar(invoke_args(contract, source, fn, args, ["--send=no"]))
     return json.loads(out) if out else None
 
 
