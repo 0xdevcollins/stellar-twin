@@ -8,15 +8,16 @@
 //! carries its entry's `lastModifiedLedgerSeq`.
 
 use super::classic::{holding_key, offer_key};
-use crate::books::{better, first_offer, pool_key, Entry, Pair};
+use crate::books::{better, first_offer, pool_key, Pair};
 use crate::chain::sha256;
+use crate::horizon::Listed;
 use crate::state::{Mark, StoredEntry, View};
 use crate::XDR_LIMITS;
 use anyhow::{bail, Result};
 use soroban_env_host::xdr::{
-    AccountId, Asset, Hash, LedgerEntry, LedgerEntryChange, LedgerEntryData, LedgerEntryExt,
-    LedgerKey, LedgerKeyTrustLine, LedgerKeyTtl, LiquidityPoolEntryBody, OfferEntry, PoolId,
-    TrustLineAsset, TtlEntry, WriteXdr,
+    AccountEntry, AccountId, Asset, Hash, LedgerEntry, LedgerEntryChange, LedgerEntryData,
+    LedgerEntryExt, LedgerKey, LedgerKeyTrustLine, LedgerKeyTtl, LiquidityPoolEntryBody,
+    OfferEntry, PoolId, TrustLineAsset, TtlEntry, WriteXdr,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -46,6 +47,11 @@ impl<'a> Working<'a> {
             Some(v) => Ok(v.clone()),
             None => self.view.get(key),
         }
+    }
+
+    /// An account's sequence number without what Twin added to it.
+    pub fn network_sequence(&self, account: &AccountEntry) -> Result<i64> {
+        self.view.network_sequence(account)
     }
 
     /// Reads every key at once, so the ones Twin has not seen are fetched in
@@ -140,41 +146,41 @@ impl<'a> Working<'a> {
             .filter(|o| sells(o))
             .min_by(|a, b| better((&a.price, a.offer_id), (&b.price, b.offer_id)))
             .cloned();
-        let left: Vec<_> = book
+        let mut listed = book
             .offers
             .iter()
             .filter(|o| !self.is_written(&o.key()))
-            .take(OFFERS_AT_ONCE)
-            .collect();
-        if left
-            .first()
-            .is_some_and(|o| !self.view.copy().holds(&o.key()))
-        {
-            let used = |o: &&Entry| {
-                let holding = |asset| holding_key(&o.seller, asset);
-                let account = holding(&Asset::Native);
-                [o.key(), account, holding(selling), holding(buying)]
-            };
-            self.view.warm(left.iter().flat_map(used).collect())?;
-        }
-        for listed in &left {
-            // An offer on a list nobody could prove may be gone.
-            let Some(stored) = self.get(&listed.key())? else {
-                continue;
-            };
-            let LedgerEntryData::Offer(o) = &stored.entry.data else {
-                bail!("internal error: not an offer entry");
-            };
-            if !sells(o) {
-                continue;
+            .peekable();
+        'book: while let Some(first) = listed.peek() {
+            let read_already = self.view.copy().holds(&first.key());
+            let next: Vec<_> = listed.by_ref().take(OFFERS_AT_ONCE).collect();
+            if !read_already {
+                let used = |o: &&Listed| {
+                    let holding = |asset| holding_key(&o.seller, asset);
+                    let account = holding(&Asset::Native);
+                    [o.key(), account, holding(selling), holding(buying)]
+                };
+                self.view.warm(next.iter().flat_map(used).collect())?;
             }
-            let first = best
-                .as_ref()
-                .is_none_or(|b| better((&o.price, o.offer_id), (&b.price, b.offer_id)).is_lt());
-            if first {
-                best = Some(o.clone());
+            for listed in next {
+                // An offer on a list nobody could prove may be gone.
+                let Some(stored) = self.get(&listed.key())? else {
+                    continue;
+                };
+                let LedgerEntryData::Offer(o) = &stored.entry.data else {
+                    bail!("internal error: not an offer entry");
+                };
+                if !sells(o) {
+                    continue;
+                }
+                let first = best
+                    .as_ref()
+                    .is_none_or(|b| better((&o.price, o.offer_id), (&b.price, b.offer_id)).is_lt());
+                if first {
+                    best = Some(o.clone());
+                }
+                break 'book;
             }
-            break;
         }
         match best {
             Some(o) => Ok(self.get(&key_of(&o))?.map(|e| (*e.entry).clone())),

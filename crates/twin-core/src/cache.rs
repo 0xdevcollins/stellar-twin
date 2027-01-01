@@ -10,7 +10,8 @@
 //! network. `twin fork --state <file>` keeps both, in a file of the same kind
 //! with the session added (crate::session).
 
-use crate::books::{Book, Entry, Pair};
+use crate::books::{Book, Pair};
+use crate::horizon::Listed;
 use crate::impersonate::Actors;
 use crate::session::{SavedSession, Session};
 use crate::state::{Kept, MainnetCopy, Mark, Served, StoredEntry};
@@ -72,12 +73,18 @@ struct SavedBook {
     /// Asset, base64.
     selling: String,
     buying: String,
-    /// Each offer's ID, seller and price (numerator and denominator), best
-    /// first.
-    offers: Vec<(i64, String, i32, i32)>,
+    /// Best first.
+    offers: Vec<SavedOffer>,
     /// These are all the offers there were at the fork, and no others.
     proven: bool,
+    /// The last ledger they were listed at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    listed_at: Option<u32>,
 }
+
+/// An offer's ID, seller, price (numerator and denominator) and the ledger
+/// that last changed it.
+type SavedOffer = (i64, String, i32, i32, u32);
 
 /// A fork read back from disk.
 pub struct Loaded {
@@ -141,32 +148,38 @@ fn format_of(saved: &Saved) -> u32 {
 
 impl SavedBook {
     fn of((selling, buying): &Pair, book: &Book) -> Result<Self> {
-        let offer = |o: &Entry| (o.id, o.seller.to_string(), o.price.n, o.price.d);
+        let offer = |o: &Listed| {
+            let seller = o.seller.to_string();
+            (o.id, seller, o.price.n, o.price.d, o.last_modified)
+        };
         Ok(Self {
             selling: selling.to_xdr_base64(XDR_LIMITS)?,
             buying: buying.to_xdr_base64(XDR_LIMITS)?,
             offers: book.offers.iter().map(offer).collect(),
             proven: book.proven,
+            listed_at: book.listed_at,
         })
     }
 
     fn decode(&self) -> Result<(Pair, Book)> {
         let asset = |xdr| Asset::from_xdr_base64(xdr, XDR_LIMITS).context("decoding an asset");
-        let offer = |(id, seller, n, d): &(i64, String, i32, i32)| {
+        let offer = |(id, seller, n, d, last_modified): &SavedOffer| {
             if *n <= 0 || *d <= 0 {
                 bail!("offer {id} has no valid price");
             }
-            Ok(Entry {
+            Ok(Listed {
                 id: *id,
                 seller: seller
                     .parse()
                     .map_err(|_| anyhow!("{seller} is not an account"))?,
                 price: Price { n: *n, d: *d },
+                last_modified: *last_modified,
             })
         };
         let book = Book {
             offers: self.offers.iter().map(offer).collect::<Result<_>>()?,
             proven: self.proven,
+            listed_at: self.listed_at,
         };
         Ok(((asset(&self.selling)?, asset(&self.buying)?), book))
     }
@@ -319,7 +332,8 @@ impl Cache {
         name.push(format!(".{}.tmp", std::process::id()));
         let temporary = self.path.with_file_name(name);
         let written = (|| -> Result<()> {
-            let out = BufWriter::new(File::create(&temporary)?);
+            let private = file.session.is_some();
+            let out = BufWriter::new(create(&temporary, private)?);
             let mut gzip = GzEncoder::new(out, Compression::default());
             serde_json::to_writer(&mut gzip, &file)?;
             gzip.finish()?.flush()?;
@@ -331,6 +345,26 @@ impl Cache {
         }
         written
     }
+}
+
+/// A new file in place of any other. Only its owner can read a `private` one:
+/// a session holds signed transactions.
+fn create(path: &Path, private: bool) -> std::io::Result<File> {
+    // A file that is there already would keep its own permissions.
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let mut options = File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    options.open(path)
 }
 
 fn keep_saving(cache: Weak<Cache>) {
@@ -501,5 +535,9 @@ mod tests {
         assert!(found[1].entry.is_none(), "{}", describe_key(&key(9)));
         assert_eq!(found[1].mark, Mark::Unverified);
         assert_eq!(copy.counts().unwrap().not_cached, 1);
+        // Nobody asked the network about it, so a file must not say that it
+        // was absent: a later Twin could take that for proof.
+        let kept: Vec<LedgerKey> = copy.kept().unwrap().into_iter().map(|k| k.key).collect();
+        assert_eq!(kept, [key(1)]);
     }
 }

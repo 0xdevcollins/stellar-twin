@@ -16,7 +16,7 @@ use crate::{LedgerState, XDR_LIMITS};
 use anyhow::{anyhow, bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
-use soroban_env_host::xdr::{LedgerCloseMeta, ReadXdr};
+use soroban_env_host::xdr::{Asset, LedgerCloseMeta, ReadXdr, WriteXdr};
 use std::sync::Arc;
 
 /// Persistent collections throughout, so a copy costs almost nothing.
@@ -82,6 +82,10 @@ enum SavedEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         prng_seed: Option<String>,
         impersonated: Vec<String>,
+        /// The assets sold and bought on each order book it needed that Twin
+        /// could not prove, base64.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        unproven: Vec<(String, String)>,
     },
     Write {
         entries: Vec<Recorded>,
@@ -117,10 +121,15 @@ impl SavedSession {
                     hash,
                     prng_seed,
                     impersonated,
+                    unproven,
                 } => SavedEvent::Transaction {
                     hash: hex::encode(hash),
                     prng_seed: prng_seed.map(hex::encode),
                     impersonated: impersonated.iter().map(|a| a.to_string()).collect(),
+                    unproven: unproven
+                        .iter()
+                        .map(|(selling, buying)| Ok((asset_xdr(selling)?, asset_xdr(buying)?)))
+                        .collect::<Result<_>>()?,
                 },
                 Event::Write(entries) => SavedEvent::Write {
                     entries: recorded(&mut entries.iter().map(|(k, e)| (k, e)))?,
@@ -168,6 +177,7 @@ impl SavedSession {
                     hash,
                     prng_seed,
                     impersonated,
+                    unproven,
                 } => {
                     let hash = bytes32(&hash)?;
                     chain.tx(&hash).ok_or_else(missing)?;
@@ -175,6 +185,10 @@ impl SavedSession {
                         hash,
                         prng_seed: prng_seed.as_deref().map(bytes32).transpose()?,
                         impersonated: actors(&impersonated)?,
+                        unproven: unproven
+                            .iter()
+                            .map(|(selling, buying)| Ok((asset(selling)?, asset(buying)?)))
+                            .collect::<Result<_>>()?,
                     }
                 }
                 SavedEvent::Write { entries } => Event::Write(decoded(&entries)?),
@@ -286,6 +300,14 @@ where
 
 fn actors(addresses: &[String]) -> Result<Actors> {
     addresses.iter().map(|a| a.parse()).collect()
+}
+
+fn asset_xdr(asset: &Asset) -> Result<String> {
+    Ok(asset.to_xdr_base64(XDR_LIMITS)?)
+}
+
+fn asset(xdr: &str) -> Result<Asset> {
+    Asset::from_xdr_base64(xdr, XDR_LIMITS).context("decoding an asset")
 }
 
 fn bytes32(text: &str) -> Result<[u8; 32]> {

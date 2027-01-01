@@ -6,6 +6,7 @@
 //! which knows what each was before. What an offer holds is not kept here: it
 //! is read like any other entry when something trades with it.
 
+use crate::cheats::asset_name;
 use crate::horizon::{Horizon, Listed};
 use crate::state::{MainnetCopy, View};
 use anyhow::{bail, Context, Result};
@@ -26,25 +27,11 @@ const PAUSE: Duration = Duration::from_secs(1);
 /// Every offer that sells one asset for another, best first.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Book {
-    pub offers: Vec<Entry>,
+    pub offers: Vec<Listed>,
     /// These are all the offers there were at the fork, and no others.
     pub proven: bool,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Entry {
-    pub id: i64,
-    pub seller: AccountId,
-    pub price: Price,
-}
-
-impl Entry {
-    pub fn key(&self) -> LedgerKey {
-        LedgerKey::Offer(LedgerKeyOffer {
-            seller_id: self.seller.clone(),
-            offer_id: self.id,
-        })
-    }
+    /// The last ledger Horizon listed them at. None if nobody asked it.
+    pub listed_at: Option<u32>,
 }
 
 /// Which of two offers a taker gets first: the cheaper, then the older.
@@ -90,10 +77,15 @@ impl Books {
         self.read.write().unwrap().extend(kept);
     }
 
-    /// Every book read so far, in the order of their assets.
+    /// Every book read so far, in the order of their assets. One that an
+    /// offline Twin served as empty was not read.
     pub fn kept(&self) -> Vec<(Pair, Arc<Book>)> {
         let read = self.read.read().unwrap();
-        let mut all: Vec<_> = read.iter().map(|(p, b)| (p.clone(), b.clone())).collect();
+        let mut all: Vec<_> = read
+            .iter()
+            .filter(|(_, book)| book.proven || book.listed_at.is_some())
+            .map(|(pair, book)| (pair.clone(), book.clone()))
+            .collect();
         all.sort_by(|a, b| a.0.cmp(&b.0));
         all
     }
@@ -102,13 +94,18 @@ impl Books {
         self.read.read().unwrap().get(pair).cloned()
     }
 
-    /// The first book read for a pair is kept, like the first value of an
-    /// entry.
+    /// Keeps the first book read for a pair, like the first value of an
+    /// entry, unless it was not proven.
     fn keep(&self, pair: &Pair, book: Book) -> Arc<Book> {
         let mut read = self.read.write().unwrap();
-        read.entry(pair.clone())
-            .or_insert_with(|| Arc::new(book))
-            .clone()
+        match read.get(pair) {
+            Some(kept) if kept.proven => kept.clone(),
+            _ => {
+                let book = Arc::new(book);
+                read.insert(pair.clone(), book.clone());
+                book
+            }
+        }
     }
 }
 
@@ -116,7 +113,7 @@ impl MainnetCopy {
     /// The offers that sold `pair.0` for `pair.1` at the fork.
     pub fn book(&self, pair: &Pair) -> Result<Arc<Book>> {
         if let Some(book) = self.books().known(pair) {
-            return Ok(book);
+            return self.settle_book(pair, book);
         }
         let book = match &self.books().source {
             Source::Nowhere => bail!("{}", no_source()),
@@ -124,6 +121,7 @@ impl MainnetCopy {
             Source::Recorded => Book {
                 offers: self.recorded_offers(|sells, buys, _| (sells, buys) == (&pair.0, &pair.1)),
                 proven: true,
+                listed_at: None,
             },
             Source::File => {
                 tracing::warn!("an order book is not in the cache, so it is served as empty");
@@ -131,6 +129,7 @@ impl MainnetCopy {
                 Book {
                     offers: Vec::new(),
                     proven: false,
+                    listed_at: None,
                 }
             }
             Source::Horizon(horizon) => self
@@ -140,6 +139,20 @@ impl MainnetCopy {
         let book = self.books().keep(pair, book);
         self.changed();
         Ok(book)
+    }
+
+    /// `book`, or what it was at the fork if it was read before the follower
+    /// had caught up and that can be told now.
+    fn settle_book(&self, pair: &Pair, book: Arc<Book>) -> Result<Arc<Book>> {
+        match book.listed_at {
+            Some(at) if !book.proven && self.history().through() >= at => {
+                let book = self.at_fork(pair, book.offers.clone(), at)?;
+                let book = self.books().keep(pair, book);
+                self.changed();
+                Ok(book)
+            }
+            _ => Ok(book),
+        }
     }
 
     fn read_book(&self, horizon: &Horizon, pair: &Pair) -> Result<Book> {
@@ -159,39 +172,45 @@ impl MainnetCopy {
             }
             std::thread::sleep(PAUSE);
         };
+        self.history().wait_for(listing.read_at.1);
+        self.at_fork(pair, listing.offers, listing.read_at.1)
+    }
+
+    /// The book at the fork, from a list of its offers that was read until
+    /// ledger `listed_at`.
+    fn at_fork(&self, pair: &Pair, listed: Vec<Listed>, listed_at: u32) -> Result<Book> {
         // An offer nobody changed between the fork and the last page is on
         // the list as it was. Of the others, the follower knows what they
         // were, once it has read as far.
         let history = self.history();
-        history.wait_for(listing.read_at.1);
-        let proven = history.through() >= listing.read_at.1;
-        let changed = history.offers(pair)?;
-        let mut seen: BTreeSet<i64> = changed.iter().map(|o| o.id).collect();
-        let entry = |o: Listed| Entry {
-            id: o.id,
-            seller: o.seller,
-            price: o.price,
-        };
-        let mut offers: Vec<Entry> = changed.into_iter().map(entry).collect();
-        for offer in listing.offers {
-            if (offer.last_modified <= fork || !proven) && seen.insert(offer.id) {
-                offers.push(entry(offer));
+        let proven = history.through() >= listed_at;
+        let mut offers = history.offers(pair)?;
+        let mut seen: BTreeSet<i64> = offers.iter().map(|o| o.id).collect();
+        for offer in listed {
+            let unchanged = offer.last_modified <= self.fork_ledger();
+            if (unchanged || !proven) && seen.insert(offer.id) {
+                offers.push(offer);
             }
         }
         offers.sort_by(|a, b| better((&a.price, a.id), (&b.price, b.id)));
-        Ok(Book { offers, proven })
+        Ok(Book {
+            offers,
+            proven,
+            listed_at: Some(listed_at),
+        })
     }
 
     /// The offers among the entries of a recorded copy.
-    fn recorded_offers(&self, wanted: impl Fn(&Asset, &Asset, &AccountId) -> bool) -> Vec<Entry> {
+    fn recorded_offers(&self, wanted: impl Fn(&Asset, &Asset, &AccountId) -> bool) -> Vec<Listed> {
         let mut offers = Vec::new();
         self.each_held(|entry| {
             if let LedgerEntryData::Offer(o) = &entry.data {
                 if wanted(&o.selling, &o.buying, &o.seller_id) {
-                    offers.push(Entry {
+                    offers.push(Listed {
                         id: o.offer_id,
                         seller: o.seller_id.clone(),
                         price: o.price.clone(),
+                        last_modified: entry.last_modified_ledger_seq,
                     });
                 }
             }
@@ -204,22 +223,12 @@ impl MainnetCopy {
     /// that are recorded. The caller checks that none is missing.
     pub fn offers_by(&self, account: &AccountId) -> Result<Vec<LedgerKey>> {
         Ok(match &self.books().source {
-            Source::Horizon(horizon) => {
-                let listed = horizon.offers_by(account)?;
-                let key = |o: Listed| {
-                    LedgerKey::Offer(LedgerKeyOffer {
-                        seller_id: o.seller,
-                        offer_id: o.id,
-                    })
-                };
-                listed.into_iter().map(key).collect()
-            }
-            _ => self
-                .recorded_offers(|_, _, seller| seller == account)
-                .iter()
-                .map(Entry::key)
-                .collect(),
-        })
+            Source::Horizon(horizon) => horizon.offers_by(account)?,
+            _ => self.recorded_offers(|_, _, seller| seller == account),
+        }
+        .iter()
+        .map(Listed::key)
+        .collect())
     }
 
     /// The same for the liquidity pools it had shares of.
@@ -251,6 +260,11 @@ pub fn no_source() -> &'static str {
      it with --horizon <URL>"
 }
 
+/// An order book in words.
+pub fn describe((selling, buying): &Pair) -> String {
+    format!("{} for {}", asset_name(selling), asset_name(buying))
+}
+
 /// The least key of an offer: every offer's key follows it, before any key of
 /// another kind.
 pub fn first_offer() -> LedgerKey {
@@ -270,13 +284,17 @@ impl View {
     /// The offers on the network's book, best first.
     pub fn book(&self, pair: &Pair) -> Result<Arc<Book>> {
         let book = self.copy().book(pair)?;
-        if self.is_strict() && !book.proven {
+        if book.proven {
+            return Ok(book);
+        }
+        if self.is_strict() {
             bail!(
                 "Twin cannot prove which offers there were at the fork ledger {}, and --strict \
                  refuses to guess",
                 self.copy().fork_ledger()
             );
         }
+        self.note_unproven(pair);
         Ok(book)
     }
 }
@@ -284,6 +302,11 @@ impl View {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::follow::{tests::ledger, ForkHistory};
+    use crate::upstream::Upstream;
+    use soroban_env_host::xdr::{
+        LedgerEntry, LedgerEntryChange, LedgerEntryExt, OfferEntry, OfferEntryExt,
+    };
 
     #[test]
     fn the_cheaper_offer_is_better_then_the_older() {
@@ -306,10 +329,70 @@ mod tests {
         let book = |proven| Book {
             offers: Vec::new(),
             proven,
+            listed_at: None,
         };
         assert!(books.known(&pair).is_none());
+        // One that is not proven makes way for one that is.
+        assert!(!books.keep(&pair, book(false)).proven);
+        assert!(books.kept().is_empty());
         assert!(books.keep(&pair, book(true)).proven);
         assert!(books.keep(&pair, book(false)).proven);
         assert_eq!(books.kept().len(), 1);
+    }
+
+    /// A list read before the follower had caught up is worked out again once
+    /// it has: an offer made since the fork goes, one filled since comes back.
+    #[test]
+    fn a_book_is_proven_once_the_ledgers_are_read() {
+        const FORK: u32 = 100;
+        let pair = (Asset::Native, Asset::Native);
+        let offer = |id, last_modified| LedgerEntry {
+            last_modified_ledger_seq: last_modified,
+            data: LedgerEntryData::Offer(OfferEntry {
+                seller_id: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256([1; 32]))),
+                offer_id: id,
+                selling: Asset::Native,
+                buying: Asset::Native,
+                amount: 1,
+                price: Price { n: 1, d: 1 },
+                flags: 0,
+                ext: OfferEntryExt::V0,
+            }),
+            ext: LedgerEntryExt::V0,
+        };
+        let listed = |id, last_modified| match offer(id, last_modified).data {
+            LedgerEntryData::Offer(o) => Listed {
+                id,
+                seller: o.seller_id,
+                price: o.price,
+                last_modified,
+            },
+            _ => unreachable!(),
+        };
+        let history = Arc::new(ForkHistory::new(FORK, false));
+        let copy = MainnetCopy::new(Arc::new(Upstream::offline()), history.clone(), false)
+            .with_books(Source::File);
+        let read_early = Book {
+            offers: vec![listed(1, FORK - 1), listed(3, FORK + 2)],
+            proven: false,
+            listed_at: Some(FORK + 2),
+        };
+        copy.books().restore([(pair.clone(), read_early)]);
+        let ids = || {
+            let book = copy.book(&pair).unwrap();
+            let ids: Vec<i64> = book.offers.iter().map(|o| o.id).collect();
+            (ids, book.proven)
+        };
+        let filled = offer(2, FORK - 5);
+        let filled = vec![
+            LedgerEntryChange::State(filled.clone()),
+            LedgerEntryChange::Removed(filled.to_key()),
+        ];
+        history.record(&ledger(FORK + 1, filled)).unwrap();
+        assert_eq!(ids(), (vec![1, 3], false));
+        let made = vec![LedgerEntryChange::Created(offer(3, FORK + 2))];
+        history.record(&ledger(FORK + 2, made)).unwrap();
+        assert_eq!(ids(), (vec![1, 2], true));
+        assert!(copy.books().kept()[0].1.proven);
     }
 }

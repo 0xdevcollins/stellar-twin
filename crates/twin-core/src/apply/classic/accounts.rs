@@ -250,7 +250,8 @@ pub fn merge(destination: &MuxedAccount, cx: &Op, st: &mut Tracked) -> Step<Done
     // A later transaction could otherwise run again once the account is
     // created anew.
     let starting = i64::from(st.ledger_seq()) << 32;
-    require(a.seq_num.0 < starting, result(R::SeqnumTooFar))?;
+    let sequence = st.working().network_sequence(a)?;
+    require(sequence < starting, result(R::SeqnumTooFar))?;
     let sponsoring =
         st.carried.sponsors.values().any(|s| *s == cx.source) || sponsorship_counts(a).0 > 0;
     require(!sponsoring, result(R::IsSponsor))?;

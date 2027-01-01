@@ -9,7 +9,7 @@
 //! Every read, from the host or from an RPC call, goes overlay first, then
 //! the mainnet copy, then upstream.
 
-use crate::books::{Books, Source};
+use crate::books::{Books, Pair, Source};
 use crate::follow::ForkHistory;
 use crate::upstream::{RawEntry, Upstream, MAX_KEYS_PER_CALL};
 use anyhow::{anyhow, bail, Context, Result};
@@ -17,8 +17,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use soroban_env_host::storage::{EntryWithLiveUntil, SnapshotSource};
 use soroban_env_host::xdr::{
-    LedgerEntry, LedgerEntryData, LedgerEntryExt, LedgerKey, ReadXdr, ScErrorCode, ScErrorType,
-    ScVal, WriteXdr,
+    AccountEntry, LedgerEntry, LedgerEntryData, LedgerEntryExt, LedgerKey, LedgerKeyAccount,
+    ReadXdr, ScErrorCode, ScErrorType, ScVal, WriteXdr,
 };
 use soroban_env_host::{HostError, DEFAULT_XDR_RW_LIMITS};
 use std::cell::RefCell;
@@ -83,8 +83,9 @@ pub struct Kept {
 
 struct Slot {
     served: Served,
-    /// The upstream ledger it was read at.
-    read_at: u32,
+    /// The upstream ledger it was read at. None if Twin was offline and never
+    /// read it, so the answer says nothing about the network.
+    read_at: Option<u32>,
     /// Nothing Twin learns later will change its mark.
     settled: bool,
 }
@@ -131,7 +132,7 @@ impl MainnetCopy {
                 entry,
                 mark: Mark::Exact,
             },
-            read_at: fork_ledger,
+            read_at: Some(fork_ledger),
             settled: true,
         };
         Self {
@@ -191,23 +192,26 @@ impl MainnetCopy {
             let settled = served.mark != Mark::Unverified || self.is_offline();
             let slot = Slot {
                 served,
-                read_at,
+                read_at: Some(read_at),
                 settled,
             };
             self.insert(key, slot);
         }
     }
 
-    /// Every answer given so far, sorted by key.
+    /// Every answer the network gave so far, sorted by key. What an offline
+    /// Twin served as absent without asking is not one.
     pub fn kept(&self) -> Result<Vec<Kept>> {
         self.settle_all()?;
         let entries = self.entries.read().unwrap();
         let mut all: Vec<Kept> = entries
             .iter()
-            .map(|(key, slot)| Kept {
-                key: key.clone(),
-                served: slot.served.clone(),
-                read_at: slot.read_at,
+            .filter_map(|(key, slot)| {
+                Some(Kept {
+                    key: key.clone(),
+                    served: slot.served.clone(),
+                    read_at: slot.read_at?,
+                })
             })
             .collect();
         all.sort_by(|a, b| a.key.cmp(&b.key));
@@ -397,7 +401,7 @@ impl MainnetCopy {
                 entry: None,
                 mark: Mark::Unverified,
             },
-            read_at: self.fork_ledger(),
+            read_at: None,
             settled: true,
         };
         self.insert(key.clone(), slot);
@@ -424,7 +428,7 @@ impl MainnetCopy {
                     entry: proven.entry,
                     mark: proven.mark,
                 },
-                read_at,
+                read_at: Some(read_at),
                 settled: true,
             },
             None => Slot {
@@ -432,7 +436,7 @@ impl MainnetCopy {
                     entry: read,
                     mark: Mark::Unverified,
                 },
-                read_at,
+                read_at: Some(read_at),
                 // If the follower has read past `read_at` and still cannot
                 // prove the value, it never will.
                 settled: self.history.through() >= read_at,
@@ -451,6 +455,9 @@ impl MainnetCopy {
                     continue;
                 };
                 (slot.served.entry.clone(), slot.read_at)
+            };
+            let Some(read_at) = read_at else {
+                continue;
             };
             let mut slot = self.slot(key, read.clone(), read_at)?;
             if !slot.settled {
@@ -530,6 +537,8 @@ pub struct View {
     failure: RefCell<Option<anyhow::Error>>,
     /// The keys read so far, if they are being recorded.
     reads: RefCell<Option<BTreeSet<LedgerKey>>>,
+    /// The order books read that Twin cannot prove.
+    unproven: RefCell<BTreeSet<Pair>>,
 }
 
 impl View {
@@ -541,6 +550,7 @@ impl View {
             sequence_offset: 0,
             failure: RefCell::new(None),
             reads: RefCell::new(None),
+            unproven: RefCell::default(),
         }
     }
 
@@ -549,6 +559,23 @@ impl View {
     pub fn with_sequence_offset(mut self, offset: i64) -> Self {
         self.sequence_offset = offset;
         self
+    }
+
+    /// The sequence number `account` would have on the network: without what
+    /// Twin added to it, if it is a copy of an account there.
+    pub fn network_sequence(&self, account: &AccountEntry) -> Result<i64> {
+        let sequence = account.seq_num.0;
+        if self.sequence_offset == 0 || sequence < self.sequence_offset {
+            return Ok(sequence);
+        }
+        let key = LedgerKey::Account(LedgerKeyAccount {
+            account_id: account.account_id.clone(),
+        });
+        let copied = self.copy.get_many(&[key])?;
+        Ok(match copied.first().and_then(|s| s.entry.as_ref()) {
+            Some(_) => sequence - self.sequence_offset,
+            None => sequence,
+        })
     }
 
     pub fn overlay(&self) -> &Overlay {
@@ -570,6 +597,15 @@ impl View {
 
     pub fn take_reads(&self) -> BTreeSet<LedgerKey> {
         self.reads.borrow_mut().take().unwrap_or_default()
+    }
+
+    pub(crate) fn note_unproven(&self, pair: &Pair) {
+        self.unproven.borrow_mut().insert(pair.clone());
+    }
+
+    /// The order books read that may not be what they were at the fork.
+    pub fn take_unproven(&self) -> BTreeSet<Pair> {
+        self.unproven.take()
     }
 
     pub fn take_failure(&self) -> Option<anyhow::Error> {

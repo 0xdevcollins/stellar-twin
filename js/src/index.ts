@@ -98,6 +98,12 @@ export interface TwinInfo {
   absentKeys: number;
   /** Keys an offline Twin was asked for that its cache does not hold. */
   notInCache: number;
+  /**
+   * Order books that transactions used before Twin could tell which offers they
+   * held at the fork, such as "USDC:G… for native". Those trades may have had
+   * another price.
+   */
+  unprovenBooks: string[];
   upstreamCalls: number;
   /** Twin reads the ledgers the network closes after the fork, unless told not to. */
   follower: {

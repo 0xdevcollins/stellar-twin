@@ -1029,7 +1029,7 @@ fn contract_id(s: &str) -> Result<ContractId> {
     ContractId::from_str(s).map_err(|_| anyhow!("{s:?} is not a contract address (C...)"))
 }
 
-pub(crate) fn instance_key(contract: &ContractId) -> LedgerKey {
+pub fn instance_key(contract: &ContractId) -> LedgerKey {
     LedgerKey::ContractData(LedgerKeyContractData {
         contract: ScAddress::Contract(contract.clone()),
         key: ScVal::LedgerKeyContractInstance,

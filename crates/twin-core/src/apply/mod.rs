@@ -169,17 +169,15 @@ pub fn apply(
     put_account(&mut w, &source_key, &before, account)?;
     let mut touched = vec![(source_key, before)];
     use_up_signer(&mut w, &frame.source(), &frame.inner_hash, &mut touched)?;
-    if is_classic {
-        // stellar-core also removes the signer from every operation's
-        // source, recording only the accounts that had it.
-        for op in frame.operations() {
-            use_up_signer(
-                &mut w,
-                &frame.op_source(op),
-                &frame.inner_hash,
-                &mut touched,
-            )?;
-        }
+    // stellar-core also removes the signer from every operation's source,
+    // recording only the accounts that had it.
+    for op in frame.operations() {
+        use_up_signer(
+            &mut w,
+            &frame.op_source(op),
+            &frame.inner_hash,
+            &mut touched,
+        )?;
     }
     changes_before.extend(changes_since(&w, &touched)?);
 

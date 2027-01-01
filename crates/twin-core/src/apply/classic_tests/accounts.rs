@@ -197,6 +197,36 @@ fn a_merge_moves_everything_and_deletes_the_account() {
     assert_eq!(out.ops(), vec![merged(AccountMergeResult::HasSubEntries)]);
 }
 
+/// Twin raises the sequence numbers of the accounts it copies, far above the
+/// most a merge allows. The limit is for the number the network knows.
+#[test]
+fn a_copied_account_merges_if_it_could_on_the_network() {
+    use crate::state::SEQUENCE_OFFSET;
+    let merging = |sequence: i64| {
+        let mut world = World::new();
+        world.offset = SEQUENCE_OFFSET;
+        let mut copied = account(1, 100 * XLM);
+        copied.seq_num.0 = sequence;
+        world.network = vec![LedgerEntry {
+            last_modified_ledger_seq: 900,
+            data: LedgerEntryData::Account(copied.clone()),
+            ext: LedgerEntryExt::V0,
+        }];
+        copied.seq_num.0 += SEQUENCE_OFFSET;
+        let mut t = tx(1, vec![merge(2)]);
+        t.seq_num.0 = copied.seq_num.0 + 1;
+        world.set_account(copied);
+        run(&world, signed(t, &[1])).ops()
+    };
+    let balance = 100 * XLM - 100;
+    assert_eq!(merging(SEQ), [merged(AccountMergeResult::Success(balance))]);
+    let next_ledger = i64::from(LEDGER + 1) << 32;
+    assert_eq!(
+        merging(next_ledger - 1),
+        [merged(AccountMergeResult::SeqnumTooFar)]
+    );
+}
+
 #[test]
 fn a_sponsor_pays_the_reserves_of_what_is_created_meanwhile() {
     let world = without_data("k");

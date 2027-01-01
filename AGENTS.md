@@ -178,7 +178,8 @@ release, run `./scripts/package.sh <target>`.
 - `trace.html` shows values that contracts chose, so it puts them on the page
   as text only, and it loads nothing from other sites.
 - Offline, what is not in the cache file is reported as absent, marked
-  `unverified`, counted and warned about. Never serve it as certain.
+  `unverified`, counted and warned about. Never serve it as certain, and never
+  save it: a later Twin would take it for what the network said.
 - `scripts/price_drop.py` and `crates/twin-wasm/js/price-drop.mjs` do the same
   steps. Change both together.
 - Dev account keys are random for each install. Never add fixed or
@@ -186,6 +187,8 @@ release, run `./scripts/package.sh <target>`.
 - Impersonation must never write Twin's signer, or the code it adds to a
   contract, into stored state.
 - An order book counts as known only if Horizon listed it at or after the fork
-  and Twin has read every ledger up to that listing. `--strict` refuses any other.
+  and Twin has read every ledger up to that listing. `--strict` refuses any other;
+  without it, a transaction that used one is warned about, listed in `twin_info`
+  and never bundled.
 - A `--state` file holds signed transactions. Keep it out of the repository, and
   never make a command that publishes one; a bundle is what people share.

@@ -391,3 +391,18 @@ fn a_record_without_its_order_book_says_so() {
     let why = view.book(&(usd(), Asset::Native)).unwrap_err();
     assert!(why.to_string().contains("not in the network's records"));
 }
+
+/// The best offers on a list can all be gone by the time Twin reads them.
+/// The ones after them still trade.
+#[test]
+fn a_taker_looks_past_offers_that_are_gone() {
+    let mut world = market(&[sells_usd(2, 900, 10 * XLM, (1, 1))]);
+    world.gone = (1..=60)
+        .map(|n| sells_usd(2, n, 10 * XLM, (1, 2)))
+        .collect();
+    let out = run(&world, by_1(receive_usd(XLM, XLM)));
+    let PathPaymentStrictReceiveResult::Success(s) = received(&out) else {
+        panic!("{:?}", received(&out))
+    };
+    assert_eq!(taken(&s.offers), [(900, XLM, XLM)]);
+}

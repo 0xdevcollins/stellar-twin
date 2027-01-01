@@ -12,10 +12,9 @@
 
 use crate::apply::frame::Frame;
 use crate::apply::modules::Modules;
-use crate::apply::{self, validate, Closing, Placement};
-use crate::books::Pair;
+use crate::apply::{self, classic, validate, Closing, Placement};
+use crate::books::{self, Pair};
 use crate::chain::{self, sha256};
-use crate::cheats::asset_name;
 use crate::follow::expires_unseen;
 use crate::impersonate::{Actor, Actors, Impersonation};
 use crate::network::Settings;
@@ -41,6 +40,8 @@ pub(crate) enum Event {
         prng_seed: Option<[u8; 32]>,
         /// The accounts and contracts it needed that Twin was impersonating.
         impersonated: Actors,
+        /// The order books it needed that Twin could not prove.
+        unproven: BTreeSet<Pair>,
     },
     /// Entries written by friendbot, cheat methods or Twin's own set-up.
     Write(Vec<(LedgerKey, Option<StoredEntry>)>),
@@ -265,12 +266,7 @@ impl Bundle {
                 }
             }
         }
-        let books = copy.books().kept().into_iter().map(|(pair, _)| pair);
-        Ok(Replay {
-            outcomes,
-            reads,
-            books: books.collect(),
-        })
+        Ok(Replay { outcomes, reads })
     }
 
     /// What a reader should know the rehearsal assumed.
@@ -278,6 +274,7 @@ impl Bundle {
         let mut impersonated = BTreeSet::new();
         let mut written = Vec::new();
         let mut absent = Vec::new();
+        let mut traded = BTreeSet::new();
         for recorded in &self.state.entries {
             let (key, entry) = recorded.decode(Mark::Exact)?;
             if taken_as_absent(&key, &entry) {
@@ -287,8 +284,20 @@ impl Bundle {
         for step in &self.transactions {
             match step {
                 Step::Transaction {
-                    impersonated: i, ..
-                } => impersonated.extend(i.iter().cloned()),
+                    impersonated: i,
+                    envelope,
+                    ..
+                } => {
+                    impersonated.extend(i.iter().cloned());
+                    let envelope = TransactionEnvelope::from_xdr_base64(envelope, XDR_LIMITS)
+                        .context("decoding a transaction")?;
+                    // The hash, which depends on the network, is not needed.
+                    for op in Frame::new(envelope, [0; 32])?.operations() {
+                        for (sent, received) in classic::trades(&op.body) {
+                            traded.insert(books::describe(&(received.clone(), sent.clone())));
+                        }
+                    }
+                }
                 Step::Write { entries } => {
                     for e in entries {
                         let key = describe_key(&LedgerKey::from_xdr_base64(&e.key, XDR_LIMITS)?);
@@ -304,6 +313,7 @@ impl Bundle {
             impersonated,
             written,
             absent,
+            books: traded,
         })
     }
 }
@@ -317,6 +327,9 @@ pub struct Assumptions {
     /// Temporary entries the network did not have when Twin looked. They may
     /// have been there at the fork and expired in between.
     pub absent: Vec<String>,
+    /// The order books its transactions may have traded on. A replay takes
+    /// the offers in the bundle as all there were.
+    pub books: BTreeSet<String>,
 }
 
 fn taken_as_absent(key: &LedgerKey, entry: &Option<StoredEntry>) -> bool {
@@ -328,8 +341,6 @@ pub struct Replay {
     pub outcomes: Vec<Outcome>,
     /// Every key the transactions read.
     reads: BTreeSet<LedgerKey>,
-    /// Every pair of assets they looked for offers of.
-    books: Vec<Pair>,
 }
 
 impl Recorded {
@@ -443,7 +454,17 @@ impl Twin {
                     hash,
                     prng_seed,
                     impersonated,
+                    unproven,
                 } => {
+                    if let Some(pair) = unproven.first() {
+                        bail!(
+                            "transaction {} needed the offers of {}, and Twin could not prove \
+                             which offers there were at the fork ledger, so a bundle of it would \
+                             prove nothing",
+                            hex::encode(hash),
+                            books::describe(pair)
+                        );
+                    }
                     let record = chain
                         .tx(hash)
                         .and_then(|t| Some((t, chain.ledger(t.ledger)?)));
@@ -499,16 +520,6 @@ impl Twin {
                      signatures, so it cannot be bundled. It differs in: {}",
                     ours.hash,
                     theirs.differences(ours)?.join("; ")
-                );
-            }
-        }
-        for pair in &replay.books {
-            if self.copy.books().known(pair).is_some_and(|b| !b.proven) {
-                bail!(
-                    "Twin cannot prove which offers sold {} for {} at the fork ledger, so a \
-                     bundle of it would prove nothing",
-                    asset_name(&pair.0),
-                    asset_name(&pair.1)
                 );
             }
         }

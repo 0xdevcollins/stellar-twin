@@ -333,14 +333,15 @@ not kept. With `--cache` as well, a new `--state` starts from that recorded fork
 and leaves it as it is.
 
 A `--state` file holds your transactions as you signed them, so keep it to
-yourself. To share what you did, save a bundle, which has no signatures (see
+yourself; Twin makes it readable only by you. To share what you did, save a bundle, which has no signatures (see
 "Receipts").
 
 Offline, Twin can only serve what the file holds:
 
 - Anything else is reported as absent and marked `unverified`, with a warning
   in the log and a count in `twin_info` (`notInCache`). `--strict` refuses it
-  instead. So record a fork by running what you want to repeat.
+  instead. So record a fork by running what you want to repeat. None of this
+  goes into the file, so a Twin that continues it online asks the network.
 - Twin cannot ask whether a key controls a mainnet account, so it cannot refuse
   signatures from such keys unless the file says so (see "Sending
   transactions"). Use throwaway keys.
@@ -497,8 +498,14 @@ its seller's balances, from Stellar RPC like any other entry.
 
 The book is the one at the fork. Twin leaves out offers made since, and puts back
 the ones mainnet has changed or filled since, as they were, from the ledgers it
-reads. If it cannot show that a book is complete, `--strict` refuses to trade on
-it.
+reads. If it cannot show yet that a book is complete, as when you continue an old
+fork and trade at once, `--strict` refuses the trade. Without `--strict` the trade
+goes through with a warning in the log, `twin_info` lists the pair in
+`unprovenBooks`, and the transaction cannot go into a bundle. Once Twin has read
+enough ledgers, it works the book out again.
+
+The Horizon must be one of the network you forked. Twin asks it which network it
+serves, and refuses another one.
 
 A busy pair has thousands of offers, and the first trade on one can take several
 seconds. After that it is as fast as any other transaction. Offline, a book that
@@ -656,8 +663,8 @@ each one did. The receipt holds the SHA-256 of each part. `twin verify`
 3. replays the transactions offline and compares every result.
 
 It also lists the accounts that were impersonated, the entries that were set
-directly, and the temporary entries taken as absent, so a reader sees what the
-rehearsal assumed.
+directly, the temporary entries taken as absent, and the order books whose offers
+it took from the bundle, so a reader sees what the rehearsal assumed.
 
 Bundles never contain signatures, so no one can submit a rehearsed transaction
 to mainnet. A replay therefore takes it that each account signed. That is why
@@ -680,7 +687,7 @@ upgraded, and a receipt cannot be changed.
   list them. The offers themselves, and everything else a trade reads, come from
   Stellar RPC and carry a mark.
 - A bundle holds the offers a trade met. A replay cannot tell whether the book
-  had a better one.
+  had a better one, so `twin verify` names each book a bundle trades on.
 - Friendbot sends real transactions, from an account of Twin's own that it
   fills with XLM as needed.
 - The cheat methods write entries directly. No transaction is
@@ -701,6 +708,8 @@ upgraded, and a receipt cannot be changed.
 - To act as an impersonated contract, Twin puts a small check in front of the
   contract's own `__check_auth`, for the length of one call. What the contract's
   own check would have used or refused, such as a spending limit, does not apply.
+  If the call also restores that contract's code from the archive, it is not
+  charged for compiling it, as it would be on mainnet; simulation does count it.
 - Each transaction closes a ledger of its own, at the time on Twin's clock:
   the real time, plus however far `twin_warp` or `twin_mine` moved it.
   Ledgers closed within the same second share their close time. Mainnet

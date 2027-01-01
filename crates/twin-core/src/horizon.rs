@@ -6,7 +6,7 @@
 //! other entry (crate::state).
 
 use anyhow::Result;
-use soroban_env_host::xdr::{AccountId, Asset, PoolId, Price};
+use soroban_env_host::xdr::{AccountId, Asset, LedgerKey, LedgerKeyOffer, PoolId, Price};
 
 /// An offer's place on an order book.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,6 +16,15 @@ pub struct Listed {
     pub price: Price,
     /// The ledger that last changed it.
     pub last_modified: u32,
+}
+
+impl Listed {
+    pub fn key(&self) -> LedgerKey {
+        LedgerKey::Offer(LedgerKeyOffer {
+            seller_id: self.seller.clone(),
+            offer_id: self.id,
+        })
+    }
 }
 
 /// Every offer that sells one asset for another.
@@ -46,10 +55,11 @@ pub use page::Horizon;
 mod client {
     use super::*;
     use anyhow::{anyhow, bail, Context};
-    use reqwest::blocking::Client;
+    use reqwest::blocking::{Client, Response};
     use serde::Deserialize;
     use soroban_env_host::xdr::Hash;
     use std::collections::BTreeMap;
+    use std::sync::OnceLock;
     use std::time::Duration;
 
     /// The most records Horizon returns in one call.
@@ -59,6 +69,16 @@ mod client {
     pub struct Horizon {
         url: String,
         client: Client,
+        /// The passphrase of the network it must serve.
+        passphrase: String,
+        /// Set once it said that it does.
+        checked: OnceLock<()>,
+    }
+
+    /// What it says about itself.
+    #[derive(Deserialize)]
+    struct Root {
+        network_passphrase: String,
     }
 
     #[derive(Deserialize)]
@@ -136,7 +156,9 @@ mod client {
     type Query = Vec<(String, String)>;
 
     impl Horizon {
-        pub fn new(url: &str) -> Result<Self> {
+        /// The Horizon at `url`, which must be one of the network that
+        /// `passphrase` names.
+        pub fn new(url: &str, passphrase: &str) -> Result<Self> {
             let client = Client::builder()
                 .timeout(Duration::from_secs(30))
                 .user_agent(concat!("stellar-twin/", env!("CARGO_PKG_VERSION")))
@@ -145,6 +167,8 @@ mod client {
             Ok(Self {
                 url: url.trim_end_matches('/').to_string(),
                 client,
+                passphrase: passphrase.to_string(),
+                checked: OnceLock::new(),
             })
         }
 
@@ -154,6 +178,7 @@ mod client {
 
         /// Every offer that sells `selling` for `buying`.
         pub fn offers(&self, selling: &Asset, buying: &Asset) -> Result<Listing> {
+            self.check_network()?;
             let mut query = asset_query("selling", selling);
             query.extend(asset_query("buying", buying));
             // A page names where the next one starts, so they cannot be read
@@ -176,6 +201,7 @@ mod client {
 
         /// The offers of one account.
         pub fn offers_by(&self, seller: &AccountId) -> Result<Vec<Listed>> {
+            self.check_network()?;
             let query = vec![("seller".to_string(), seller.to_string())];
             let (all, _) = self.walk(&query, true, &Meeting::default())?;
             Ok(all.into_values().collect())
@@ -183,6 +209,7 @@ mod client {
 
         /// The liquidity pools an account has shares of.
         pub fn pools_of(&self, account: &AccountId) -> Result<Vec<PoolId>> {
+            self.check_network()?;
             let mut all = Vec::new();
             loop {
                 let mut query = vec![
@@ -237,19 +264,55 @@ mod client {
             }
         }
 
-        /// One call, and the ledger it was answered at.
+        /// Another network's Horizon would answer too: that there are no such
+        /// offers.
+        fn check_network(&self) -> Result<()> {
+            if self.checked.get().is_some() {
+                return Ok(());
+            }
+            let url = format!("{}/", self.url);
+            let root: Root = self
+                .ask(&url, &Query::new())?
+                .json()
+                .with_context(|| format!("{url} does not say which network it serves"))?;
+            if root.network_passphrase != self.passphrase {
+                bail!(
+                    "it serves {:?}, and the fork is of {:?}: start Twin with another --horizon",
+                    root.network_passphrase,
+                    self.passphrase
+                );
+            }
+            let _ = self.checked.set(());
+            Ok(())
+        }
+
+        /// One call for a list, and the ledger it was answered at.
         fn get<T: for<'de> Deserialize<'de>>(
             &self,
             what: &str,
             query: &Query,
         ) -> Result<(Vec<T>, u32)> {
             let url = format!("{}/{what}", self.url);
+            let response = self.ask(&url, query)?;
+            let ledger = response
+                .headers()
+                .get("latest-ledger")
+                .and_then(|v| v.to_str().ok()?.parse().ok())
+                .ok_or_else(|| anyhow!("{url} does not say which ledger it is at"))?;
+            let page: Page<T> = response
+                .json()
+                .with_context(|| format!("{url} returned something unexpected"))?;
+            Ok((page.embedded.records, ledger))
+        }
+
+        /// One call, tried again if Horizon is busy.
+        fn ask(&self, url: &str, query: &Query) -> Result<Response> {
             let mut last_error = anyhow!("no attempt made");
             for attempt in 0..ATTEMPTS {
                 if attempt > 0 {
                     std::thread::sleep(Duration::from_millis(250 * 2u64.pow(attempt)));
                 }
-                let response = match self.client.get(&url).query(query).send() {
+                let response = match self.client.get(url).query(query).send() {
                     Ok(r) => r,
                     Err(e) => {
                         last_error = anyhow!(e).context(format!("asking {url}"));
@@ -264,15 +327,7 @@ mod client {
                 if !status.is_success() {
                     bail!("{url} returned HTTP {status}");
                 }
-                let ledger = response
-                    .headers()
-                    .get("latest-ledger")
-                    .and_then(|v| v.to_str().ok()?.parse().ok())
-                    .ok_or_else(|| anyhow!("{url} does not say which ledger it is at"))?;
-                let page: Page<T> = response
-                    .json()
-                    .with_context(|| format!("{url} returned something unexpected"))?;
-                return Ok((page.embedded.records, ledger));
+                return Ok(response);
             }
             Err(last_error)
         }
@@ -321,6 +376,46 @@ mod client {
             assert_eq!((offer.id, offer.last_modified), (7, 9));
             assert_eq!(offer.price, Price { n: 3, d: 2 });
         }
+
+        /// A Horizon of the network `passphrase` names, with no offers.
+        fn serve(passphrase: &str) -> String {
+            use std::io::{BufRead, BufReader, Write};
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let root = format!("{{\"network_passphrase\":\"{passphrase}\"}}");
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let mut stream = stream.unwrap();
+                    let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+                    let request = lines.next().unwrap().unwrap();
+                    while lines.next().is_some_and(|l| !l.unwrap().is_empty()) {}
+                    let body = if request.starts_with("GET / ") {
+                        &root
+                    } else {
+                        "{\"_embedded\":{\"records\":[]}}"
+                    };
+                    let length = body.len();
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nLatest-Ledger: 9\r\nContent-Length: {length}\r\n\
+                         Connection: close\r\n\r\n{body}"
+                    );
+                }
+            });
+            url
+        }
+
+        #[test]
+        fn refuses_the_horizon_of_another_network() {
+            let url = serve("the main network");
+            let asked = |passphrase| {
+                let horizon = Horizon::new(&url, passphrase).unwrap();
+                horizon.offers(&Asset::Native, &Asset::Native)
+            };
+            assert_eq!(asked("the main network").unwrap().read_at, (9, 9));
+            let why = asked("a test network").err().unwrap().to_string();
+            assert!(why.contains("it serves \"the main network\""), "{why}");
+        }
     }
 }
 
@@ -334,7 +429,7 @@ mod page {
     pub enum Horizon {}
 
     impl Horizon {
-        pub fn new(_: &str) -> Result<Self> {
+        pub fn new(_: &str, _: &str) -> Result<Self> {
             bail!("a Twin in a web page can only be offline")
         }
 

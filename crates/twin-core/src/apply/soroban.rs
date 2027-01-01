@@ -606,12 +606,17 @@ fn acting_modules(
     if acting.is_empty() {
         return Ok(None);
     }
+    // Code that this transaction restores is not among the compiled contracts
+    // on mainnet: the host compiles it and charges for that. Twin leaves the
+    // host to it, except for the code it has to change.
+    let live = |e: &StoredEntry| e.live_until >= Some(cx.ledger_info.sequence_number);
     let codes: Vec<&ContractCodeEntry> = before
         .iter()
         .flatten()
-        .filter(|e| e.live_until >= Some(cx.ledger_info.sequence_number))
         .filter_map(|e| match &e.entry.data {
-            LedgerEntryData::ContractCode(code) => Some(code),
+            LedgerEntryData::ContractCode(code) if live(e) || acting.contains(&code.hash) => {
+                Some(code)
+            }
             _ => None,
         })
         .collect();

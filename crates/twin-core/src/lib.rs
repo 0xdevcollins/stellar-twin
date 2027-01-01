@@ -39,6 +39,7 @@ use soroban_env_host::xdr::{
 };
 use soroban_env_host::DEFAULT_XDR_RW_LIMITS;
 use state::{Kept, MainnetCopy, Mark, MarkCounts, Overlay, Served, StoredEntry, View};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 use upstream::{LedgerRecord, NetworkInfo, Upstream};
@@ -270,7 +271,7 @@ impl Twin {
         } else {
             let url = config.horizon.as_deref();
             match url.or_else(|| horizon::default_url(&passphrase)) {
-                Some(url) => Source::Horizon(Box::new(Horizon::new(url)?)),
+                Some(url) => Source::Horizon(Box::new(Horizon::new(url, &passphrase)?)),
                 None => Source::Nowhere,
             }
         };
@@ -494,9 +495,19 @@ impl Twin {
             .unwrap()
             .push(closed.ledger, vec![closed.record]);
         *self.ledger.write().unwrap() = state;
+        let unproven = view.take_unproven();
+        for pair in &unproven {
+            tracing::warn!(
+                "transaction {} needed the offers of {}, and Twin cannot prove which there were \
+                 at the fork: it may have traded at another price",
+                hex::encode(hash),
+                books::describe(pair)
+            );
+        }
         self.log(bundle::Event::Transaction {
             hash,
             prng_seed: closed.prng_seed,
+            unproven,
             impersonated: bundle::signers(&frame)
                 .iter()
                 .filter(|a| impersonating.contains(a))
@@ -528,6 +539,15 @@ impl Twin {
             absent,
             not_cached,
         } = self.copy.counts()?;
+        let journal = self.journal.read().unwrap().clone();
+        let unproven: BTreeSet<&Pair> = journal
+            .iter()
+            .filter_map(|event| match &**event {
+                bundle::Event::Transaction { unproven, .. } => Some(unproven),
+                _ => None,
+            })
+            .flatten()
+            .collect();
         Ok(json!({
             "forkLedger": self.fork.sequence,
             "latestLedger": self.ledger().sequence,
@@ -560,6 +580,7 @@ impl Twin {
             },
             "absentKeys": absent,
             "notInCache": not_cached,
+            "unprovenBooks": unproven.into_iter().map(books::describe).collect::<Vec<_>>(),
             "upstreamCalls": self.upstream.calls(),
             "follower": self.copy.history().status(),
         }))

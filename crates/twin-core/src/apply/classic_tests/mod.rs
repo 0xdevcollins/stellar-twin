@@ -4,6 +4,7 @@ use super::frame::Frame;
 use super::modules::Modules;
 use super::validate::{self, account_key, Context};
 use super::{apply, classic, Closed, Closing};
+use crate::horizon::Listed;
 use crate::network::Settings;
 use crate::state::{MainnetCopy, Mark, Overlay, StoredEntry, View};
 use ed25519_dalek::{Signer as _, SigningKey};
@@ -108,6 +109,10 @@ struct World {
     overlay: Overlay,
     /// Entries of the copy underneath, as if the network had them.
     network: Vec<LedgerEntry>,
+    /// Offers that a list names, and the network no longer has.
+    gone: Vec<OfferEntry>,
+    /// What Twin adds to the sequence numbers of accounts it copies.
+    offset: i64,
 }
 
 impl World {
@@ -116,6 +121,8 @@ impl World {
         let mut w = World {
             overlay: Overlay::new(),
             network: Vec::new(),
+            gone: Vec::new(),
+            offset: 0,
         };
         w.set_account(account(1, 100 * XLM));
         w.set_account(account(2, 100 * XLM));
@@ -185,8 +192,23 @@ impl World {
             };
             (e.to_key(), Some(stored))
         });
-        let copy = MainnetCopy::recorded(LEDGER, network);
-        View::new(overlay, Arc::new(copy), false)
+        let gone = self.gone.iter();
+        let gone = gone.map(|o| (classic::offer_key(&o.seller_id, o.offer_id), None));
+        let copy = MainnetCopy::recorded(LEDGER, network.chain(gone));
+        if let Some(first) = self.gone.first() {
+            let pair = (first.selling.clone(), first.buying.clone());
+            let mut book = (*copy.book(&pair).unwrap()).clone();
+            let listed = self.gone.iter().map(|o| Listed {
+                id: o.offer_id,
+                seller: o.seller_id.clone(),
+                price: o.price.clone(),
+                last_modified: LEDGER,
+            });
+            book.offers = listed.chain(book.offers).collect();
+            book.proven = false;
+            copy.books().restore([(pair, book)]);
+        }
+        View::new(overlay, Arc::new(copy), false).with_sequence_offset(self.offset)
     }
 
     /// The ledger after a transaction, for another account's next one.
@@ -198,6 +220,8 @@ impl World {
         World {
             overlay,
             network: self.network.clone(),
+            gone: self.gone.clone(),
+            offset: self.offset,
         }
     }
 }

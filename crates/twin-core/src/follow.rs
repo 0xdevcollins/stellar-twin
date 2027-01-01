@@ -649,7 +649,7 @@ pub fn transaction_changes(meta: &TransactionMeta) -> Vec<&LedgerEntryChange> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use soroban_env_host::xdr::{
         ContractDataEntry, ContractId, ExtensionPoint, Hash, LedgerCloseMetaV2, LedgerEntryChanges,
@@ -697,7 +697,7 @@ mod tests {
     }
 
     /// A ledger whose one transaction made `changes`.
-    fn ledger(sequence: u32, changes: Vec<LedgerEntryChange>) -> LedgerCloseMeta {
+    pub(crate) fn ledger(sequence: u32, changes: Vec<LedgerEntryChange>) -> LedgerCloseMeta {
         let mut meta = LedgerCloseMetaV2::default();
         meta.ledger_header.header.ledger_seq = sequence;
         meta.tx_processing = vec![TransactionResultMetaV1 {
